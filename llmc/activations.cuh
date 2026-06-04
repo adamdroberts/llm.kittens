@@ -52,6 +52,10 @@ __device__ inline float act_tanh_grad(float x)     { float t = tanhf(x); return 
 __device__ inline float act_relu_fwd(float x)      { return x > 0.0f ? x : 0.0f; }
 __device__ inline float act_relu_grad(float x)     { return x > 0.0f ? 1.0f : 0.0f; }
 
+// ReLU-squared (a.k.a. squared ReLU / ReLU^2, used by Primer): f(x)=relu(x)^2, f'(x)=2*relu(x)
+__device__ inline float act_relu2_fwd(float x)     { float r = x > 0.0f ? x : 0.0f; return r * r; }
+__device__ inline float act_relu2_grad(float x)    { return x > 0.0f ? 2.0f * x : 0.0f; }
+
 __device__ inline float act_leaky_relu_fwd(float x, float slope = 0.01f)  { return x > 0.0f ? x : slope * x; }
 __device__ inline float act_leaky_relu_grad(float x, float slope = 0.01f) { return x > 0.0f ? 1.0f : slope; }
 
@@ -201,6 +205,7 @@ void NAME##_backward_inplace(floatX* d_in_out, const floatX* inp, int N, cudaStr
 LLMK_ACT_DEFINE(act_sigmoid,    llmk_act::act_sigmoid_fwd(xi),    llmk_act::act_sigmoid_grad(xi))
 LLMK_ACT_DEFINE(act_tanh,       llmk_act::act_tanh_fwd(xi),       llmk_act::act_tanh_grad(xi))
 LLMK_ACT_DEFINE(act_relu,       llmk_act::act_relu_fwd(xi),       llmk_act::act_relu_grad(xi))
+LLMK_ACT_DEFINE(act_relu2,      llmk_act::act_relu2_fwd(xi),      llmk_act::act_relu2_grad(xi))
 LLMK_ACT_DEFINE(act_relu6,      llmk_act::act_relu6_fwd(xi),      llmk_act::act_relu6_grad(xi))
 LLMK_ACT_DEFINE(act_selu,       llmk_act::act_selu_fwd(xi),       llmk_act::act_selu_grad(xi))
 LLMK_ACT_DEFINE(act_silu,       llmk_act::act_silu_fwd(xi),       llmk_act::act_silu_grad(xi))
@@ -405,6 +410,33 @@ void act_prelu_backward_slope(float* dslope, const floatX* inp, const floatX* do
     NVTX_RANGE_FN();
     const int block_size = 256;
     act_prelu_backward_slope_kernel<<<C, block_size, 0, stream>>>(dslope, inp, dout, rows_per_channel, C);
+    cudaCheck(cudaGetLastError());
+}
+
+// As above, but writes (or accumulates, for grad accumulation across micro-steps)
+// the per-channel slope gradient into a floatX gradient buffer — matching how the
+// matmul dweight grads accumulate into floatX. `dout` must be the gradient w.r.t.
+// the activation output (read before the in-place input-grad pass overwrites it).
+__global__ void act_prelu_slope_grad_accum_kernel(floatX* dslope, const floatX* inp, const floatX* dout, int rows_per_channel, int C, int accumulate) {
+    int channel = blockIdx.x;
+    if (channel >= C) return;
+    float partial = 0.0f;
+    for (int i = threadIdx.x; i < rows_per_channel; i += blockDim.x) {
+        int linear = i * C + channel;
+        float x  = (float)inp[linear];
+        float dy = (float)dout[linear];
+        partial += llmk_act::act_prelu_grad_slope(x, dy);
+    }
+    float sum = blockReduce<warpReduceSum>(partial);
+    if (threadIdx.x == 0) {
+        float prev = accumulate ? (float)dslope[channel] : 0.0f;
+        dslope[channel] = (floatX)(prev + sum);
+    }
+}
+void act_prelu_slope_grad_accum(floatX* dslope, const floatX* inp, const floatX* dout, int rows_per_channel, int C, int accumulate, cudaStream_t stream) {
+    NVTX_RANGE_FN();
+    const int block_size = 256;
+    act_prelu_slope_grad_accum_kernel<<<C, block_size, 0, stream>>>(dslope, inp, dout, rows_per_channel, C, accumulate);
     cudaCheck(cudaGetLastError());
 }
 

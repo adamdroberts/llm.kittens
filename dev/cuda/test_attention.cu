@@ -223,11 +223,11 @@ static double max_abs_diff_bf16_float(const std::vector<__nv_bfloat16>& actual,
 }
 
 static int run_case(int T, bool request_tk_backward, uint64_t seed_offset,
-                    bool packed_qkv_sm120 = false) {
-    constexpr int B = 1;
-    constexpr int NH = 2;
-    constexpr int HS = 64;
-    constexpr int C = NH * HS;
+                    bool packed_qkv_sm120 = false, int HS_arg = 64, int NH_arg = 2) {
+    const int B = 1;
+    const int NH = NH_arg;
+    const int HS = HS_arg;
+    const int C = NH * HS;
 
     const int fwd_granularity = llmk::attention::fwd_sequence_granularity();
     const int bwd_granularity = llmk::attention::bwd_sequence_granularity();
@@ -390,6 +390,10 @@ int main() {
 #if defined(KITTENS_SM120) && LLMK_USE_TK_MHA_BWD && !defined(LLMK_SM120_ATOMIC_DQ)
     failures += run_case(256, true, 20000, true);
 #endif
+    // HS=128 MHA fwd+bwd (GPT-3-large / wide-head configs). On sm120 this
+    // exercises the newly-enabled D=128 TK backward; elsewhere it validates the
+    // HS=128 forward (and HS=128 backward on H100). seed offsets stay distinct.
+    failures += run_case(256, true, 30000, false, /*HS=*/128, /*NH=*/2);
     if (failures == 0) {
         printf("test_attention smoke OK\n");
     }

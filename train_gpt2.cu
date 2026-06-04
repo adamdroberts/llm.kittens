@@ -50,6 +50,10 @@ GPT-2 Transformer Neural Net training loop. See README.md for usage.
 #include "llmc/matmul.cuh"
 // defines: gelu_forward, gelu_backward_inplace
 #include "llmc/gelu.cuh"
+// defines: act_relu_*, act_silu_* (and the rest of the pointwise activation zoo)
+#include "llmc/activations.cuh"
+// defines: ActivationType, activation_forward/backward_inplace dispatch + ensemble
+#include "llmc/activation_select.cuh"
 // defines: attention_forward, attention_backward
 #include "llmc/attention.cuh"
 // defines: fused_classifier
@@ -102,7 +106,13 @@ typedef struct {
 } GPT2Config;
 
 // the parameters of the model
-constexpr const int NUM_PARAMETER_TENSORS = 16;
+// NOTE: fcgatew (index 14) is the MLP gate up-projection used ONLY by gated
+// activations (swiglu/geglu). fcpreluw (index 15) is the learnable per-channel
+// PReLU slope used ONLY by -af prelu. Both are sized 0 for modes that don't use
+// them, so they occupy no memory and are a no-op in every per-tensor loop. They are
+// inserted right after fcprojb so the per-layer tensor block stays the contiguous
+// range [2..15]; lnfw/lnfb shift to indices 16/17.
+constexpr const int NUM_PARAMETER_TENSORS = 18;
 typedef struct {
     floatX* wte; // (V, C)
     floatX* wpe; // (maxT, C)
@@ -118,6 +128,8 @@ typedef struct {
     floatX* fcb; // (L, 4*C)
     floatX* fcprojw; // (L, C, 4*C)
     floatX* fcprojb; // (L, C)
+    floatX* fcgatew; // (L, 4*C, C) gated activations only (0-sized otherwise)
+    floatX* fcpreluw; // (L, 4*C) learnable PReLU per-channel slope; -af prelu only (0-sized otherwise)
     floatX* lnfw; // (C)
     floatX* lnfb; // (C)
 } ParameterTensors;
@@ -138,11 +150,13 @@ static const char* GPT2_PARAMETER_TENSOR_NAMES[NUM_PARAMETER_TENSORS] = {
     "GPT-2 fcb per layer",
     "GPT-2 fcprojw per layer",
     "GPT-2 fcprojb per layer",
+    "GPT-2 fcgatew per layer",
+    "GPT-2 fcpreluw per layer",
     "GPT-2 lnfw",
     "GPT-2 lnfb",
 };
 
-void fill_in_parameter_sizes(size_t* param_sizes, size_t* param_sizeof, GPT2Config config) {
+void fill_in_parameter_sizes(size_t* param_sizes, size_t* param_sizeof, GPT2Config config, int mlp_has_gate, int mlp_has_prelu) {
     size_t Vp = config.padded_vocab_size;
     size_t C = config.channels;
     size_t maxT = config.max_seq_len;
@@ -161,8 +175,10 @@ void fill_in_parameter_sizes(size_t* param_sizes, size_t* param_sizeof, GPT2Conf
     param_sizes[11] = L * (4 * C); // fcb
     param_sizes[12] = L * C * (4 * C); // fcprojw
     param_sizes[13] = L * C; // fcprojb
-    param_sizes[14] = C; // lnfw
-    param_sizes[15] = C; // lnfb
+    param_sizes[14] = mlp_has_gate ? L * (4 * C) * C : 0; // fcgatew (gated only)
+    param_sizes[15] = mlp_has_prelu ? L * (4 * C) : 0;    // fcpreluw (prelu only): per-channel slope over hidden
+    param_sizes[16] = C; // lnfw
+    param_sizes[17] = C; // lnfb
 
     // populate the parameter sizes in bytes (all the same for now, keeping for future use)
     for (int i = 0; i < NUM_PARAMETER_TENSORS; i++) {
@@ -184,7 +200,7 @@ void* malloc_and_point_parameters(ParameterTensors* params, size_t* param_elemen
     floatX** ptrs[] = {
         &params->wte, &params->wpe, &params->ln1w, &params->ln1b, &params->qkvw, &params->qkvb,
         &params->attprojw, &params->attprojb, &params->ln2w, &params->ln2b, &params->fcw, &params->fcb,
-        &params->fcprojw, &params->fcprojb, &params->lnfw, &params->lnfb
+        &params->fcprojw, &params->fcprojb, &params->fcgatew, &params->fcpreluw, &params->lnfw, &params->lnfb
     };
     char* params_memory_iterator = (char*)params_memory;
     for (int i = 0; i < NUM_PARAMETER_TENSORS; i++) {
@@ -198,7 +214,7 @@ void* malloc_and_point_parameters(ParameterTensors* params, size_t* param_elemen
     return params_memory;
 }
 
-constexpr int NUM_ACTIVATION_TENSORS = 22;
+constexpr int NUM_ACTIVATION_TENSORS = 25;
 typedef struct {
     floatX* encoded; // (B, T, C)
     floatX* ln1; // (L, B, T, C)
@@ -234,6 +250,10 @@ typedef struct {
     floatX* scratch_bt4c;   // (B, T, 4*C)
     floatX* scratch_btc;    // (B, T, C)
     floatX* matmul_scratch; // max dWeight tensor, for accumulated TK A^T*B
+    // gated-activation (swiglu/geglu) and MoA buffers; 0-sized (NULL) otherwise:
+    floatX* fch_gate;   // (B, T, 4*C) gate pre-activation scratch (recomputed in backward)
+    floatX* dup_scratch;// (B, T, 4*C) grad w.r.t. the up pre-activation (gated backward)
+    floatX* dl_btc_gate;// (B, T, C)   grad w.r.t. ln2 from the gate proj (summed with the up's)
 } ActivationTensors;
 
 
@@ -246,7 +266,7 @@ struct TensorSpec {
 
 #define TENSOR_SPEC(pointer, size) TensorSpec{(void**)(&pointer), (size), dtype_of(pointer)};
 
-void fill_in_activation_sizes(const ActivationTensors* data, TensorSpec (&tensors)[NUM_ACTIVATION_TENSORS], size_t B, size_t T, GPT2Config config, int recompute) {
+void fill_in_activation_sizes(const ActivationTensors* data, TensorSpec (&tensors)[NUM_ACTIVATION_TENSORS], size_t B, size_t T, GPT2Config config, int recompute, int mlp_has_gate) {
     size_t Vp = config.padded_vocab_size;
     size_t L = config.num_layers;
     size_t NH = config.num_heads;
@@ -311,6 +331,10 @@ void fill_in_activation_sizes(const ActivationTensors* data, TensorSpec (&tensor
 #else
     tensors[21] = TENSOR_SPEC(data->matmul_scratch, max(Vp * C, 4 * C * C));
 #endif
+    // Gated-activation (swiglu/geglu) and MoA scratch. 0-sized (NULL) for pointwise-only modes.
+    tensors[22] = TENSOR_SPEC(data->fch_gate,    mlp_has_gate ? B * T * 4 * C : 0);
+    tensors[23] = TENSOR_SPEC(data->dup_scratch, mlp_has_gate ? B * T * 4 * C : 0);
+    tensors[24] = TENSOR_SPEC(data->dl_btc_gate, mlp_has_gate ? B * T * C     : 0);
 }
 
 void* malloc_and_point_activations(TensorSpec (&tensors)[NUM_ACTIVATION_TENSORS]) {
@@ -387,6 +411,8 @@ typedef struct {
     int use_master_weights; // keep master weights copy in float for optim update? 0|1
     bool init_state;   // set to true if master weights need to be initialized
     int gelu_fusion; // TK GEMM epilogue GELU fusion (0=none, 1=forward, 2=reserved)
+    ActivationType activation_type;   // configured MLP mode: gelu|relu|silu|relu2|swiglu|geglu|ensemble|moa
+    ActivationType active_activation;  // concrete activation used by fwd/bwd this step (== activation_type unless MoA)
     int recompute; // recompute gelu | layernorm forward during model backward? 0|1|2
     // todo - if other functions need cpu scratch buffers in the future, reuse as generic scratch?
     int* workload_indices; // encoder_backward, B*T*num_c_groups (int)
@@ -423,11 +449,18 @@ void gpt2_init_common(GPT2 *model) {
     model->init_state = true;
     model->recompute = 1; // good default: recompute gelu but not layernorm
     model->gelu_fusion = 0; // default: off until the fused TK epilogue has H100 numerical validation
+    model->activation_type = ACTIVATION_GELU; // default preserves historical GeLU behavior
+    model->active_activation = ACTIVATION_GELU; // concrete activation used by fwd/bwd
 }
 
 void gpt2_fill_parameter_metadata(GPT2 *model) {
     // fill in all the parameter tensor dimensions and types
-    fill_in_parameter_sizes(model->param_elements, model->param_sizeof, model->config);
+    // The gate projection (fcgatew) is only allocated when the activation mode can
+    // use it (gated standalone or MoA); model->activation_type must be set before
+    // gpt2_allocate_weights() runs (it is, in main(), before the model build).
+    int mlp_has_gate = activation_mode_needs_gate(model->activation_type);
+    int mlp_has_prelu = activation_mode_needs_prelu(model->activation_type);
+    fill_in_parameter_sizes(model->param_elements, model->param_sizeof, model->config, mlp_has_gate, mlp_has_prelu);
     model->num_parameters = 0;
     model->num_parameters_bytes = 0;
     for (int i = 0; i < NUM_PARAMETER_TENSORS; i++) {
@@ -492,8 +525,9 @@ void gpt2_allocate_state(GPT2 *model, int B, int T) {
     model->batch_size = B;
     model->seq_len = T;
 
-    // allocate the space
-    fill_in_activation_sizes(&model->acts, model->acts_specs, B, T, model->config, model->recompute);
+    // allocate the space (gated/MoA modes need the extra gate/dup/dl_btc_gate scratch)
+    fill_in_activation_sizes(&model->acts, model->acts_specs, B, T, model->config, model->recompute,
+                             activation_mode_needs_gate(model->activation_type));
     model->acts_memory = malloc_and_point_activations(model->acts_specs);
 #if defined(LLMK_SM120_USE_LIBTORCH_DRESIDUAL_ZERO)
     model->dresidual_libtorch = memory_libtorch_wrap_floatx((floatX*)model->acts.scratch_btc,
@@ -754,23 +788,33 @@ void gpt_build_from_descriptor(GPT2 *model, const char* descriptor) {
     for (int l = 0; l < L; l++) {
         offset = 0;
         for (int i = 0; i < NUM_PARAMETER_TENSORS; i++) {
-            // the layernorm parameters are all initialized to 1
-            if (l == 0 && (i == 2 || i == 8 || i == 14)) { // only at l = 0 to init these just once
+            // the layernorm parameters are all initialized to 1 (lnfw is index 16)
+            if (l == 0 && (i == 2 || i == 8 || i == 16)) { // only at l = 0 to init these just once
                 for (size_t j = 0; j < model->param_elements[i]; j++) {
                     params_memory_cpu[offset + j] = 1.0f;
                 }
             }
-            // weights tensors are handled here
+            // PReLU slopes (fcpreluw, index 15) init to 0.25 per channel, per layer
+            // (the standard PReLU init from He et al.); 0-sized for non-prelu modes.
+            if (i == 15 && model->param_elements[i] > 0) {
+                size_t n_per_layer = model->param_elements[i] / L; // == 4*C
+                size_t layer_offset = l * n_per_layer;
+                for (size_t j = 0; j < n_per_layer; j++) {
+                    params_memory_cpu[offset + layer_offset + j] = (floatX)0.25f;
+                }
+            }
+            // weights tensors are handled here (fcgatew is index 14, a per-layer up-proj)
             if ((l == 0 && (i == 0 || i == 1)) // only at l = 0, init the wte and wpe tensors
-              || i == 4 || i == 6 || i == 10 || i == 12) {
+              || i == 4 || i == 6 || i == 10 || i == 12 || i == 14) {
                 size_t n = model->param_elements[i];
                 size_t layer_offset = 0;
                 if (i == 0) {
                     // for wte tensor (padded vocab) override to init V instead of Vp rows
                     n = model->config.vocab_size * model->config.channels;
                 }
-                if (i == 4 || i == 6 || i == 10 || i == 12) {
+                if (i == 4 || i == 6 || i == 10 || i == 12 || i == 14) {
                     // weight tensors, we are only initializing layer l
+                    // (i == 14 is fcgatew; n is 0 in pointwise-only modes — skipped below)
                     assert(n % L == 0);
                     n = n / L;
                     layer_offset = l * n;
@@ -778,13 +822,15 @@ void gpt_build_from_descriptor(GPT2 *model, const char* descriptor) {
                 // in GPT-2, the projections back into the residual stream are additionally
                 // scaled by 1/sqrt(2*L) for training stability
                 float scale = (i == 6 || i == 12) ? 0.02f * residual_scale : 0.02f;
-                // okay let's draw the random numbers and write them
-                float *fp32_buffer = (float*)mallocCheck(n * sizeof(float));
-                normal_(fp32_buffer, n, 0.0f, scale, &init_rng);
-                for (size_t j = 0; j < n; j++) {
-                    params_memory_cpu[offset + layer_offset + j] = (floatX)fp32_buffer[j];
+                // okay let's draw the random numbers and write them (skip 0-sized tensors)
+                if (n > 0) {
+                    float *fp32_buffer = (float*)mallocCheck(n * sizeof(float));
+                    normal_(fp32_buffer, n, 0.0f, scale, &init_rng);
+                    for (size_t j = 0; j < n; j++) {
+                        params_memory_cpu[offset + layer_offset + j] = (floatX)fp32_buffer[j];
+                    }
+                    free(fp32_buffer);
                 }
-                free(fp32_buffer);
             }
             offset += model->param_elements[i];
         }
@@ -851,6 +897,8 @@ void gpt2_forward(GPT2 *model, const int* inputs, size_t B, size_t T) {
         floatX* l_fcb = params.fcb + l * 4*C;
         floatX* l_fcprojw = params.fcprojw + l * C * 4*C;
         floatX* l_fcprojb = params.fcprojb + l * C;
+        floatX* l_fcgatew = params.fcgatew + l * 4*C * C; // gate up-proj; only used for gated activations
+        floatX* l_fcpreluw = params.fcpreluw + l * 4*C;   // PReLU per-channel slope; only used for -af prelu
 
         // get the pointers of the activations for this layer
         floatX* l_ln1 = (model->recompute < 2) ? acts.ln1 + l * B * T * C : acts.lnf;
@@ -864,6 +912,7 @@ void gpt2_forward(GPT2 *model, const int* inputs, size_t B, size_t T) {
         // reuse the same activation buffer at each layer, as we'll re-compute the gelu during backward
         // very useful because we dramatically reduce VRAM usage, and may be able to fit larger batch size
         floatX* l_fch_gelu = (model->recompute < 1) ? acts.fch_gelu + l * B * T * 4*C : acts.fch_gelu;
+        floatX* l_fch_gate = acts.fch_gate; // single gate pre-activation buffer (gated/MoA); NULL otherwise
         floatX* l_residual3 = acts.residual3 + l * B * T * C;
         floatX* scratch = (floatX*)acts.output; // used for non-cudnn attention, fcproj, attproj, etc.
 
@@ -884,11 +933,32 @@ void gpt2_forward(GPT2 *model, const int* inputs, size_t B, size_t T) {
 
         matmul_forward(scratch, l_atty, l_attprojw, l_attprojb, B, T, C, C, main_stream);
         fused_residual_forward5(l_residual2, l_ln2, l_ln2_mean, l_ln2_rstd, residual, scratch, l_ln2w, l_ln2b, B*T, C, main_stream);
-        if (model->gelu_fusion >= 1 && matmul_forward_gelu_supported(B, T, C, 4 * C)) {
-            matmul_forward_gelu(l_fch_gelu, l_fch, l_ln2, l_fcw, l_fcb, B, T, C, 4 * C, main_stream);
-        } else {
+        // The concrete activation for this step (== activation_type unless MoA, which
+        // commits a winner per K-step window).
+        ActivationType act = model->active_activation;
+        if (activation_is_gated(act)) {
+            // gated MLP: hidden = act_g(gate) * up, with hidden width = 4C so the
+            // down-projection (fcprojw, 4C->C) is shared with the pointwise path.
+            matmul_forward(l_fch, l_ln2, l_fcw, l_fcb, B, T, C, 4*C, main_stream);          // up (with bias)
+            matmul_forward(l_fch_gate, l_ln2, l_fcgatew, NULL, B, T, C, 4*C, main_stream);  // gate (no bias)
+            gated_forward(act, l_fch_gelu, l_fch_gate, l_fch, B*T*4*C, main_stream);
+        } else if (act == ACTIVATION_PRELU) {
+            // Parametric ReLU: same backbone as pointwise, but the negative slope is a
+            // learnable per-channel parameter (l_fcpreluw, one slope per hidden channel).
             matmul_forward(l_fch, l_ln2, l_fcw, l_fcb, B, T, C, 4*C, main_stream);
-            gelu_forward(l_fch_gelu, l_fch, B*T*4*C, main_stream);
+            act_prelu_forward(l_fch_gelu, l_fch, l_fcpreluw, B*T*4*C, 4*C, main_stream);
+        } else {
+            // pointwise MLP. GELU-specific GEMM-epilogue fusion only applies for GeLU;
+            // relu/silu/relu2/ensemble take the generic non-fused dispatch path.
+            bool use_gelu_fusion = (act == ACTIVATION_GELU)
+                                   && model->gelu_fusion >= 1
+                                   && matmul_forward_gelu_supported(B, T, C, 4 * C);
+            if (use_gelu_fusion) {
+                matmul_forward_gelu(l_fch_gelu, l_fch, l_ln2, l_fcw, l_fcb, B, T, C, 4 * C, main_stream);
+            } else {
+                matmul_forward(l_fch, l_ln2, l_fcw, l_fcb, B, T, C, 4*C, main_stream);
+                activation_forward(act, l_fch_gelu, l_fch, B*T*4*C, main_stream);
+            }
         }
         matmul_forward(scratch, l_fch_gelu, l_fcprojw, l_fcprojb, B, T, 4*C, C, main_stream);
         // OK, fusion across blocks.
@@ -1042,6 +1112,8 @@ void gpt2_backward_and_reduce(GPT2 *model, int* inputs, const int* targets, int 
         floatX* l_ln2b = params.ln2b + l * C;
         floatX* l_fcw = params.fcw + l * 4*C * C;
         floatX* l_fcprojw = params.fcprojw + l * C * 4*C;
+        floatX* l_fcgatew = params.fcgatew + l * 4*C * C; // gated activations only
+        floatX* l_fcpreluw = params.fcpreluw + l * 4*C;   // PReLU slope; -af prelu only
         // get the pointers of the gradients of the weights for this layer
         floatX* dl_ln1w = grads.ln1w + l * C;
         floatX* dl_ln1b = grads.ln1b + l * C;
@@ -1055,6 +1127,8 @@ void gpt2_backward_and_reduce(GPT2 *model, int* inputs, const int* targets, int 
         floatX* dl_fcb = grads.fcb + l * 4*C;
         floatX* dl_fcprojw = grads.fcprojw + l * C * 4*C;
         floatX* dl_fcprojb = grads.fcprojb + l * C;
+        floatX* dl_fcgatew = grads.fcgatew + l * 4*C * C; // gated activations only
+        floatX* dl_fcpreluw = grads.fcpreluw + l * 4*C;   // PReLU slope grad; -af prelu only
         // get the pointers of the activations for this layer
         floatX* l_ln1 = (model->recompute < 2) ? acts.ln1 + l * B * T * C : acts.lnf;
         float* l_ln1_mean = acts.ln1_mean + l * B * T;
@@ -1067,34 +1141,89 @@ void gpt2_backward_and_reduce(GPT2 *model, int* inputs, const int* targets, int 
         float* l_ln2_rstd = acts.ln2_rstd + l * B * T;
         floatX* l_fch_pre_gelu = acts.fch + l * B * T * 4*C;
         floatX* l_fch_gelu = (model->recompute < 1) ? acts.fch_gelu + l * B * T * 4*C : acts.fch_gelu;
+        floatX* l_fch_gate = acts.fch_gate;       // gate pre-activation scratch (gated/MoA)
+        floatX* dup_scratch = acts.dup_scratch;   // grad w.r.t. up pre-activation (gated/MoA)
+        floatX* dl_btc_gate = acts.dl_btc_gate;   // grad w.r.t. ln2 from gate proj (gated/MoA)
         // get the pointers of the gradients of the activations for this layer
         // notice that there is no l *, because we just have a single copy, and keep
         // re-using this memory in every Transformer block as we calculate backward pass
 
         floatX* dl_bt4c = (floatX*)model->acts.scratch_bt4c;
 
-        // start the backward pass for this layer
-        if(model->recompute >= 1) {
-            // recompute >= 1 means we recompute gelu. in this case,
-            // l_fch_gelu is just a buffer, so re-compute the gelu from l_fch here
-            gelu_forward(l_fch_gelu, l_fch_pre_gelu, B*T*4*C, main_stream);
+        // start the backward pass for this layer; `act` is the concrete activation
+        // used in the matching forward (== activation_type unless MoA).
+        ActivationType act = model->active_activation;
+        if (activation_is_gated(act)) {
+            // Gated MLP backward (port of train_llama3.cu's SwiGLU backward).
+            // The gate pre-activation is single-buffered, so recompute it here (it needs
+            // l_ln2, which we recompute first at -r 2). The gated hidden (l_fch_gelu) is
+            // recomputed at -r >= 1, or kept per-layer from the forward at -r 0.
+            if (model->recompute >= 2) {
+                layernorm_forward(l_ln2, l_ln2_mean, l_ln2_rstd, l_residual2, l_ln2w, l_ln2b, B, T, C, main_stream);
+            }
+            matmul_forward(l_fch_gate, l_ln2, l_fcgatew, NULL, B, T, C, 4*C, main_stream); // recompute gate pre-act
+            if (model->recompute >= 1) {
+                gated_forward(act, l_fch_gelu, l_fch_gate, l_fch_pre_gelu, B*T*4*C, main_stream);
+            }
+            // down-projection backward: dl_bt4c = grad w.r.t. the gated hidden
+            matmul_backward(dl_bt4c, dl_fcprojw, dl_fcprojb, dresidual, l_fch_gelu, l_fcprojw,
+                            scratchF, B, T, 4*C, C, main_stream, dweight_accumulate,
+                            matmul_scratch, matmul_scratch_elements);
+            // split the hidden gradient to the gate and up pre-activations.
+            // dgate reuses l_fch_gelu (free now that the matmul above has read it).
+            floatX* dgate = l_fch_gelu;
+            gated_backward(act, dgate, dup_scratch, dl_bt4c, l_fch_gate, l_fch_pre_gelu, B*T*4*C, main_stream);
+            // gate and up projection backward, then sum their two grad-w.r.t-ln2 contributions
+            matmul_backward(dl_btc_gate, dl_fcgatew, NULL, dgate, l_ln2, l_fcgatew, scratchF, B, T, C, 4*C, main_stream, dweight_accumulate, matmul_scratch, matmul_scratch_elements);
+            matmul_backward(dl_btc, dl_fcw, dl_fcb, dup_scratch, l_ln2, l_fcw, scratchF, B, T, C, 4*C, main_stream, dweight_accumulate, matmul_scratch, matmul_scratch_elements);
+            elem_add(dl_btc, dl_btc, dl_btc_gate, B*T*C, main_stream);
+            // layernorm backward does += to dresidual, accumulating the MLP block's gradient
+            layernorm_backward(dresidual, dl_ln2w, dl_ln2b, scratchF, dl_btc, l_residual2, l_ln2w, l_ln2_mean, l_ln2_rstd, B, T, C, main_stream);
+        } else if (act == ACTIVATION_PRELU) {
+            // Parametric ReLU backward: produces BOTH the input gradient and the
+            // per-channel slope gradient (the learnable parameter).
+            if (model->recompute >= 1) {
+                act_prelu_forward(l_fch_gelu, l_fch_pre_gelu, l_fcpreluw, B*T*4*C, 4*C, main_stream);
+            }
+            // down-projection backward: dl_bt4c = grad w.r.t. the activation output
+            matmul_backward(dl_bt4c, dl_fcprojw, dl_fcprojb, dresidual, l_fch_gelu, l_fcprojw,
+                            scratchF, B, T, 4*C, C, main_stream, dweight_accumulate,
+                            matmul_scratch, matmul_scratch_elements);
+            // slope gradient first (reads dl_bt4c as dout, before the in-place input pass)
+            act_prelu_slope_grad_accum(dl_fcpreluw, l_fch_pre_gelu, dl_bt4c, B*T, 4*C, dweight_accumulate, main_stream);
+            // input gradient: dl_bt4c *= prelu'(x) in place
+            act_prelu_backward_input(dl_bt4c, l_fch_pre_gelu, l_fcpreluw, B*T*4*C, 4*C, main_stream);
+            if (model->recompute >= 2) {
+                layernorm_forward(l_ln2, l_ln2_mean, l_ln2_rstd, l_residual2, l_ln2w, l_ln2b, B, T, C, main_stream);
+            }
+            matmul_backward(dl_btc, dl_fcw, dl_fcb, dl_bt4c, l_ln2, l_fcw, scratchF, B, T, C, 4 * C, main_stream, dweight_accumulate, matmul_scratch, matmul_scratch_elements);
+            layernorm_backward(dresidual, dl_ln2w, dl_ln2b, scratchF, dl_btc, l_residual2, l_ln2w, l_ln2_mean, l_ln2_rstd, B, T, C, main_stream);
+        } else {
+            // pointwise MLP backward (the original GPT-2 path)
+            if(model->recompute >= 1) {
+                // recompute >= 1 means we recompute the activation. in this case,
+                // l_fch_gelu is just a buffer, so re-compute it from l_fch here
+                activation_forward(act, l_fch_gelu, l_fch_pre_gelu, B*T*4*C, main_stream);
+            }
+            // GELU-fused matmul backward only applies when the activation is GeLU.
+            bool fused_gelu_backward = (act == ACTIVATION_GELU)
+                                       && model->gelu_fusion >= 1 && matmul_backward_gelu_fusion_supported();
+            matmul_backward(dl_bt4c, dl_fcprojw, dl_fcprojb, dresidual, l_fch_gelu, l_fcprojw,
+                            scratchF, B, T, 4*C, C, main_stream, dweight_accumulate,
+                            matmul_scratch, matmul_scratch_elements,
+                            fused_gelu_backward ? l_fch_pre_gelu : nullptr,
+                            fused_gelu_backward);
+            if (!fused_gelu_backward) {
+                activation_backward_inplace(act, dl_bt4c, l_fch_pre_gelu, B*T*4*C, main_stream);
+            }
+            if(model->recompute >= 2) {
+                // same as gelu above, l_ln1 and l_ln2 are just buffers if recompute >= 2, recompute them here on demand
+                layernorm_forward(l_ln2, l_ln2_mean, l_ln2_rstd, l_residual2, l_ln2w, l_ln2b, B, T, C, main_stream);
+            }
+            matmul_backward(dl_btc, dl_fcw, dl_fcb, dl_bt4c, l_ln2, l_fcw, scratchF, B, T, C, 4 * C, main_stream, dweight_accumulate, matmul_scratch, matmul_scratch_elements);
+            // layernorm backward does += to the dresidual, so it correctly accumulates grad from the MLP block above
+            layernorm_backward(dresidual, dl_ln2w, dl_ln2b, scratchF, dl_btc, l_residual2, l_ln2w, l_ln2_mean, l_ln2_rstd, B, T, C, main_stream);
         }
-        bool fused_gelu_backward = model->gelu_fusion >= 1 && matmul_backward_gelu_fusion_supported();
-        matmul_backward(dl_bt4c, dl_fcprojw, dl_fcprojb, dresidual, l_fch_gelu, l_fcprojw,
-                        scratchF, B, T, 4*C, C, main_stream, dweight_accumulate,
-                        matmul_scratch, matmul_scratch_elements,
-                        fused_gelu_backward ? l_fch_pre_gelu : nullptr,
-                        fused_gelu_backward);
-        if (!fused_gelu_backward) {
-            gelu_backward_inplace(dl_bt4c, l_fch_pre_gelu, B*T*4*C, main_stream);
-        }
-        if(model->recompute >= 2) {
-            // same as gelu above, l_ln1 and l_ln2 are just buffers if recompute >= 2, recompute them here on demand
-            layernorm_forward(l_ln2, l_ln2_mean, l_ln2_rstd, l_residual2, l_ln2w, l_ln2b, B, T, C, main_stream);
-        }
-        matmul_backward(dl_btc, dl_fcw, dl_fcb, dl_bt4c, l_ln2, l_fcw, scratchF, B, T, C, 4 * C, main_stream, dweight_accumulate, matmul_scratch, matmul_scratch_elements);
-        // layernorm backward does += to the dresidual, so it correctly accumulates grad from the MLP block above
-        layernorm_backward(dresidual, dl_ln2w, dl_ln2b, scratchF, dl_btc, l_residual2, l_ln2w, l_ln2_mean, l_ln2_rstd, B, T, C, main_stream);
         matmul_backward(dl_btc, dl_attprojw, dl_attprojb, dresidual, l_atty, l_attprojw, scratchF, B, T, C, C, main_stream, dweight_accumulate, matmul_scratch, matmul_scratch_elements);
 
         floatX* l_att = acts.att + 2 * l * B * NH * T;
@@ -1133,6 +1262,18 @@ void gpt2_backward_and_reduce(GPT2 *model, int* inputs, const int* targets, int 
                 C * 4 * C, C
             };
             multi_gpu_async_reduce_gradient(pointers, nelem, &multi_gpu_config, main_stream);
+            // gated modes also have a per-layer gate projection gradient to reduce
+            if (activation_mode_needs_gate(model->activation_type)) {
+                floatX* const gate_pointers[] = { dl_fcgatew };
+                const size_t gate_nelem[] = { (size_t)4 * C * C };
+                multi_gpu_async_reduce_gradient(gate_pointers, gate_nelem, &multi_gpu_config, main_stream);
+            }
+            // PReLU has a per-layer slope gradient to reduce
+            if (activation_mode_needs_prelu(model->activation_type)) {
+                floatX* const prelu_pointers[] = { dl_fcpreluw };
+                const size_t prelu_nelem[] = { (size_t)4 * C };
+                multi_gpu_async_reduce_gradient(prelu_pointers, prelu_nelem, &multi_gpu_config, main_stream);
+            }
         }
     }
     encoder_backward(grads.wte, grads.wpe, scratchX, model->workload_indices, model->bucket_info,
@@ -1176,7 +1317,8 @@ ShardInfo gpt2_get_tensor_at_layer(const GPT2 *model, int layer_id, int param_te
     }
     size_t size = model->param_elements[param_tensor_id] ;
     // if we are in the transformer block, we need to additionally offset by the layer id
-    if(2 <= param_tensor_id && param_tensor_id <= 13) {
+    // (per-layer tensors are the contiguous range [2..15]; 14 is fcgatew, 15 is fcpreluw)
+    if(2 <= param_tensor_id && param_tensor_id <= 15) {
         size /= model->config.num_layers;
         offset += (ptrdiff_t)(layer_id * size);
     }
@@ -1208,7 +1350,7 @@ float* gpt2_calculate_grad_norm_squared_device(GPT2 *model, MultiGpuConfig* mult
             ShardInfo shard = multi_gpu_get_shard_offset(tensor.size, multi_gpu_config, 1);
             ptrdiff_t offset = tensor.offset + shard.offset;
             bool is_first_pass = (i == 0);
-            if((i < 2 || i > 13)) {
+            if((i < 2 || i > 15)) {
                 global_norm_squared(grad_norm_squared, grads_memory + offset, shard.size, 0, 1,
                                     max_num_block_sums, is_first_pass, main_stream);
             } else {
@@ -1285,11 +1427,13 @@ void gpt2_update(GPT2 *model, float learning_rate, float beta1, float beta2, flo
         unsigned int seed = random_u32(&model->rng_state);
 
         int num_layers = model->config.num_layers;
-        if((i < 2 || i > 13)) {
+        if((i < 2 || i > 15)) {
             num_layers = 1;
         }
 
         ShardInfo tensor = gpt2_get_tensor_at_layer(model, 0, i);
+        // skip 0-sized tensors (e.g. fcgatew in pointwise-only modes) — nothing to update
+        if (tensor.size == 0) { continue; }
         ShardInfo shard = multi_gpu_get_shard_offset(tensor.size, multi_gpu_config, 1);
         ptrdiff_t local_offset_full = tensor.offset + shard.offset;
         ptrdiff_t local_offset_partial = tensor.offset / multi_gpu_config->num_processes;
@@ -1298,7 +1442,8 @@ void gpt2_update(GPT2 *model, float learning_rate, float beta1, float beta2, flo
         // in particular this also decays the embedding weights, but this is ok:
         // - the token embeddings are weight shared and participate in the final projection to logits
         // - the position embeddings actively participate at every forward/backward pass
-        float wd = (i == 0 || i == 1 || i == 4 || i == 6 || i == 10 || i == 12) ? weight_decay : 0.0f;
+        // fcgatew (14) is a 2D up-projection weight, so it is weight-decayed like fcw.
+        float wd = (i == 0 || i == 1 || i == 4 || i == 6 || i == 10 || i == 12 || i == 14) ? weight_decay : 0.0f;
         floatX* param_ptr = zero_shards_parameters(multi_gpu_config)
                            ? (floatX*)model->param_shards_memory + local_offset_partial
                            : (floatX*)model->params_memory + local_offset_full;
@@ -1654,6 +1799,12 @@ void error_usage() {
     fprintf(stderr, "  -f <int>    enable_tf32 override (default: 1, set to 0 to disable tf32)\n");
     fprintf(stderr, "  -w <int>    keep f32 copy of weights for the optimizer? (default: 1, SM120 default: 0)\n");
     fprintf(stderr, "  -ge <int>   gelu fusion: 0=none, 1=TK forward epilogue, 2=reserved (default: 0)\n");
+    fprintf(stderr, "  -af <string> MLP activation: gelu|relu|silu|relu2|prelu|swiglu|geglu|ensemble|moa (default: gelu).\n");
+    fprintf(stderr, "               swiglu/geglu are gated (add a per-layer gate proj, larger model). prelu = Parametric ReLU\n");
+    fprintf(stderr, "               (learnable per-channel slope, init 0.25). ensemble = mean(gelu,relu,silu).\n");
+    fprintf(stderr, "               moa = Mixture of Activations: probe the 4 weight-preserving pointwise activations (gelu/relu/silu/relu2)\n");
+    fprintf(stderr, "               every -ak steps and train with the lowest-loss one. MoA keeps pointwise weights/size/speed. Non-gelu disables -ge.\n");
+    fprintf(stderr, "  -ak <int>   MoA probe interval in steps (default: 50; only used when -af moa)\n");
     // memory management
     fprintf(stderr, "  -z <int>    zero_stage, runtime stages: 0,1,2,3\n");
     fprintf(stderr, "  -r <int>    recompute: less memory but less speed. (default = 1), 0|1|2 = none,gelu,gelu+ln\n");
@@ -1705,9 +1856,12 @@ void gpt2_load_metadata_for_dry_run(GPT2* model, const char* model_source, bool 
 
 void gpt2_dry_run_validate(const char* model_source, int resuming, int use_master_weights,
                            int gelu_fusion, int recompute, int T, int zero_stage,
-                           MultiGpuConfig* dry_config) {
+                           ActivationType activation_type, MultiGpuConfig* dry_config) {
     GPT2 model;
     gpt2_init_common(&model);
+    // must match the real build so the gate weight (if any) is counted in the
+    // checkpoint payload-size validation for gated/MoA resumes
+    model.activation_type = activation_type;
     const bool weight_init = !(resuming == 1 && use_master_weights);
     gpt2_load_metadata_for_dry_run(&model, model_source, weight_init);
     model.use_master_weights = use_master_weights;
@@ -1764,6 +1918,8 @@ int main(int argc, char *argv[]) {
     int override_enable_tf32 = 1;
     int use_master_weights = -1; // -1 => per-architecture default
     int gelu_fusion = -1; // 0 = none, 1 = TK forward epilogue, 2 = reserved (-1 => per-GPU default)
+    ActivationType activation_type = ACTIVATION_GELU; // MLP nonlinearity (-af flag)
+    int moa_interval = 50; // MoA probe-and-commit interval in steps (-ak flag)
     int recompute = 1; // recompute during backward setting, 0 = none, 1 = recompute gelu
     int zero_stage = 0; // Zero Optimization Stage for Multi-GPU training
     int hellaswag_eval = 0;
@@ -1799,6 +1955,14 @@ int main(int argc, char *argv[]) {
         else if (argv[i][1] == 's' && argv[i][2] == '\0') { sample_every = atoi(argv[i+1]); }
         else if (argv[i][1] == 'g' && argv[i][2] == 'e') { gelu_fusion = atoi(argv[i+1]); }
         else if (argv[i][1] == 'g') { genT = atoi(argv[i+1]); }
+        // NOTE: -af and -ak must be matched before the bare -a below (which has no [2] guard).
+        else if (argv[i][1] == 'a' && argv[i][2] == 'f') {
+            if (!activation_type_from_string(argv[i+1], &activation_type)) {
+                fprintf(stderr, "Unknown activation '%s' (want gelu|relu|silu|relu2|swiglu|geglu|ensemble|moa)\n", argv[i+1]);
+                error_usage();
+            }
+        }
+        else if (argv[i][1] == 'a' && argv[i][2] == 'k') { moa_interval = atoi(argv[i+1]); }
         else if (argv[i][1] == 'a') { overfit_single_batch = atoi(argv[i+1]); }
         else if (argv[i][1] == 'f') { override_enable_tf32 = atoi(argv[i+1]); }
         else if (argv[i][1] == 'w') { use_master_weights = atoi(argv[i+1]); }
@@ -1857,7 +2021,7 @@ int main(int argc, char *argv[]) {
 #endif
         }
         gpt2_dry_run_validate(model_source, resuming, use_master_weights,
-                              gelu_fusion, recompute, T, zero_stage, &dry_config);
+                              gelu_fusion, recompute, T, zero_stage, activation_type, &dry_config);
         return EXIT_SUCCESS;
     }
 
@@ -1915,6 +2079,11 @@ int main(int argc, char *argv[]) {
     printf0("| overfit_single_batch  | %-50d |\n", overfit_single_batch);
     printf0("| use_master_weights    | %-50s |\n", use_master_weights ? "enabled" : "disabled");
     printf0("| gelu_fusion           | %-50d |\n", gelu_fusion);
+    if (moa_interval < 1) { moa_interval = 1; } // avoid modulo-by-zero in the MoA probe schedule
+    printf0("| activation            | %-50s |\n", activation_type_to_string(activation_type));
+    if (activation_is_moa(activation_type)) {
+        printf0("| MoA probe interval    | %-50d |\n", moa_interval);
+    }
     printf0("| grad_zero_backend     | %-50s |\n",
 #if defined(LLMK_SM120_USE_LIBTORCH_GRAD_ZERO)
             "Torch C++"
@@ -1965,6 +2134,11 @@ int main(int argc, char *argv[]) {
     // build the GPT-2 model
     GPT2 model;
     gpt2_init_common(&model);
+    // The activation mode must be set BEFORE the model build: gated (swiglu/geglu)
+    // and MoA modes allocate an extra per-layer gate projection weight (fcgatew),
+    // which is sized in fill_in_parameter_sizes() during gpt2_allocate_weights()
+    // (called from the build functions below).
+    model.activation_type = activation_type;
     if (resuming == 1) {
         // if `-y 1` was set, then we are resuming from the latest checkpoint
         // if we are using master weights, we'll init them later inside load_state()
@@ -1981,6 +2155,10 @@ int main(int argc, char *argv[]) {
 
     model.use_master_weights = use_master_weights;
     model.gelu_fusion = gelu_fusion;
+    // model.activation_type was already set before the build (gate-weight sizing).
+    // The concrete activation used by fwd/bwd: the mode itself for non-MoA; for MoA it
+    // is (re)selected by the probe-and-commit loop, seeded with the first candidate.
+    model.active_activation = activation_is_moa(activation_type) ? MOA_CANDIDATES[0] : activation_type;
     model.recompute = recompute;
     printf0("| weight init method    | %-50s |\n", resuming == 1 ? "intermediate checkpoint" : load_filename);
     printf0("| max_sequence_length T | %-50d |\n", model.config.max_seq_len);
@@ -2223,10 +2401,32 @@ int main(int argc, char *argv[]) {
         }
         // do one training step, doing forward/backward/update on total_batch_size tokens
         cudaCheck(cudaEventRecord(start));
+        // Mixture of Activations: every moa_interval steps, probe each weight-preserving
+        // pointwise candidate's loss (gelu/relu/silu/relu2 — see MOA_CANDIDATES) on the next
+        // training batch and commit the lowest-loss activation for this window. Because all
+        // candidates share the same fcw/fcprojw weights, switching between windows changes no
+        // weights and keeps full pointwise training speed (only a cheap periodic probe).
+        // The probed batch is reused as micro_step 0's training batch (no batch wasted).
+        bool moa_probe_batch_loaded = false;
+        if (activation_is_moa(model.activation_type) && (step % moa_interval == 0)) {
+            dataloader_next_batch(&train_loader);
+            ActivationType best = MOA_CANDIDATES[0];
+            float best_loss = 1e30f;
+            for (int ci = 0; ci < MOA_NUM_CANDIDATES; ci++) {
+                model.active_activation = MOA_CANDIDATES[ci];
+                float probe_loss = gpt2_validate(&model, train_loader.inputs, train_loader.targets, B, T);
+                if (probe_loss < best_loss) { best_loss = probe_loss; best = MOA_CANDIDATES[ci]; }
+            }
+            model.active_activation = best;
+            moa_probe_batch_loaded = true;
+            printf0("MoA step %d: selected %s (probe loss %.4f)\n", step, activation_type_to_string(best), best_loss);
+        }
         // gradient and loss accumulation loop over micro-batches
         for (int micro_step = 0; micro_step < grad_accum_steps; micro_step++) {
-            // fetch the next data batch
-            dataloader_next_batch(&train_loader);
+            // fetch the next data batch (micro_step 0 reuses the MoA probe batch if we loaded one)
+            if (!(moa_probe_batch_loaded && micro_step == 0)) {
+                dataloader_next_batch(&train_loader);
+            }
             // forward pass. note that we pass in grad_accum_steps, which scales down the loss
             gpt2_forward(&model, train_loader.inputs, B, T);
             // backward pass. all model params accumulate gradients with += inside this inner loop

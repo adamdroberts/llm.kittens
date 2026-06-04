@@ -220,6 +220,10 @@ several small fused pointwise ops. Each needs fwd + bwd.
       - [x] CUDA  - [ ] cuBLAS/cuBLASLt  - [ ] cuDNN  - [ ] TK 2.0 (SM120)
 - [ ] **residual_mix** — per-channel `α·x + β·x0` (generalised `residual_forward`)
       - [x] CUDA  - [ ] cuBLAS/cuBLASLt  - [ ] cuDNN  - [ ] TK 2.0 (SM120)
+- [x] **manifold_hyper_connection (MHC)** — DeepSeek-V4 non-expansive residual
+      `y = sqrt(1-β²)·residual + β·delta`, per-channel `β=σ(β_logit)`. fwd+bwd in
+      `llmc/mhc.cuh`; SM120-verified vs PyTorch ref (`make DEVICE_ARCH=SM120 test_mhc`).
+      - [x] CUDA  - [ ] cuBLAS/cuBLASLt  - [ ] cuDNN  - [ ] TK 2.0 (SM120, bandwidth-bound — plain CUDA by design, like swiglu)
 - [ ] **qk_gain** — per-head scalar gain (fold into RoPE or fused QKV)
       - [x] CUDA  - [ ] cuBLAS/cuBLASLt  - [ ] cuDNN  - [ ] TK 2.0 (SM120)
 - [ ] **aux_loss_add / loss_scale** — scalar fusion ops
