@@ -1,6 +1,7 @@
 /*
 (Approximate) GeLU non-linearity layer
 */
+#pragma once
 #include <assert.h>
 // llmc internal imports
 #include "cuda_common.h"

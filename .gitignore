@@ -79,3 +79,7 @@ __pycache__/
 !/test_*.py
 *.log
 *.bin
+log124M/dict_*
+dev/data/dict_*
+dev/data/dict.py
+train-dict*.sh

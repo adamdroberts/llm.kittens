@@ -336,8 +336,11 @@ __device__ static inline void warp_atomic_add(const GL& dst, const RT& src, cons
 template <int D, bool PACKED_GRADS, bool PACKED_QKV>
 __global__ void bwd_main_kernel(const __grid_constant__ bwd_globals<D> g)
 {
-    static_assert(D == 64, "sm120 attention bwd: v1 supports HS==64 only "
-                           "(HS=128 register pressure exceeds budget; follow-up).");
+    // D=128 is supported but register-heavy: the fp32 dK/dV accumulators
+    // (rt_fl<K_BLOCK,128>) plus the bf16 Q/K/V/dO operands exceed the 255
+    // reg/thread budget and spill to local memory. Correct, but slower than
+    // D=64; a split-D / shared-staged accumulator is the perf follow-up.
+    static_assert(D == 64 || D == 128, "sm120 attention bwd: HS must be 64 or 128");
 
     const int batch_idx   = blockIdx.z;
     const int q_head_idx  = blockIdx.y;
@@ -454,7 +457,7 @@ __global__ void bwd_main_kernel(const __grid_constant__ bwd_globals<D> g)
 template <int D, bool PACKED_GRADS, bool PACKED_QKV>
 __global__ void bwd_dq_kernel(const __grid_constant__ bwd_globals<D> g)
 {
-    static_assert(D == 64, "sm120 attention bwd_dq: v1 supports HS==64 only");
+    static_assert(D == 64 || D == 128, "sm120 attention bwd_dq: HS must be 64 or 128");
 
     const int batch_idx  = blockIdx.z;
     const int q_head_idx = blockIdx.y;
@@ -546,8 +549,10 @@ __global__ void bwd_dq_kernel(const __grid_constant__ bwd_globals<D> g)
 
 inline int fwd_sequence_granularity() { return sm120_detail::fwd_sequence_granularity(); }
 inline int bwd_sequence_granularity() { return sm120_detail::bwd_sequence_granularity(); }
-// v1 backward supports HS=64 only; HS=128 is a follow-up (register pressure).
-inline bool bwd_supports_head_dim(int HS) { return HS == 64; }
+// Backward supports HS=64 and HS=128. HS=128 spills (register pressure) and is
+// slower than HS=64, but numerically correct; a split-D accumulator is the
+// performance follow-up.
+inline bool bwd_supports_head_dim(int HS) { return HS == 64 || HS == 128; }
 
 // ---- forward launcher -----------------------------------------------------
 
@@ -688,7 +693,7 @@ inline void launch_backward_causal(bf16* q, bf16* k, bf16* v, bf16* o,
                                    int B, int NH, int T, cudaStream_t stream,
                                    bool d_precomputed = false)
 {
-    static_assert(D == 64, "sm120 attention bwd: v1 supports HS==64 only");
+    static_assert(D == 64 || D == 128, "sm120 attention bwd: HS must be 64 or 128");
     assert(T % sm120_detail::bwd_sequence_granularity() == 0 &&
            "sm120 attention bwd: T must be a multiple of 16");
 
@@ -737,7 +742,7 @@ inline void launch_backward_causal_packed_grads(bf16* q, bf16* k, bf16* v, bf16*
                                                 int B, int NH, int T, cudaStream_t stream,
                                                 bool d_precomputed = false)
 {
-    static_assert(D == 64, "sm120 attention bwd: v1 supports HS==64 only");
+    static_assert(D == 64 || D == 128, "sm120 attention bwd: HS must be 64 or 128");
     assert(T % sm120_detail::bwd_sequence_granularity() == 0 &&
            "sm120 attention bwd: T must be a multiple of the backward tile");
 
@@ -776,7 +781,7 @@ inline void launch_backward_causal_packed_qkv_packed_grads(bf16* qkv, bf16* o,
                                                            cudaStream_t stream,
                                                            bool d_precomputed = false)
 {
-    static_assert(D == 64, "sm120 attention bwd: v1 supports HS==64 only");
+    static_assert(D == 64 || D == 128, "sm120 attention bwd: HS must be 64 or 128");
     assert(T % sm120_detail::bwd_sequence_granularity() == 0 &&
            "sm120 attention bwd: T must be a multiple of the backward tile");
 
@@ -817,9 +822,12 @@ inline void launch_backward_causal_packed_grads(bf16* q, bf16* k, bf16* v, bf16*
     if (HS == 64) {
         launch_backward_causal_packed_grads<64>(
             q, k, v, o, l, og, d, packed_grad, B, NH, T, stream, d_precomputed);
+    } else if (HS == 128) {
+        launch_backward_causal_packed_grads<128>(
+            q, k, v, o, l, og, d, packed_grad, B, NH, T, stream, d_precomputed);
     } else {
         fprintf(stderr, "attention_backward: sm120 packed-gradient TK MHA backward supports "
-                        "head_dim 64 only (got %d).\n", HS);
+                        "head_dim 64 or 128 (got %d).\n", HS);
         exit(EXIT_FAILURE);
     }
 }
@@ -833,9 +841,12 @@ inline void launch_backward_causal_packed_qkv_packed_grads(bf16* qkv, bf16* o,
     if (HS == 64) {
         launch_backward_causal_packed_qkv_packed_grads<64>(
             qkv, o, l, og, d, packed_grad, B, NH, T, stream, d_precomputed);
+    } else if (HS == 128) {
+        launch_backward_causal_packed_qkv_packed_grads<128>(
+            qkv, o, l, og, d, packed_grad, B, NH, T, stream, d_precomputed);
     } else {
         fprintf(stderr, "attention_backward: sm120 packed-QKV packed-gradient TK MHA backward "
-                        "supports head_dim 64 only (got %d).\n", HS);
+                        "supports head_dim 64 or 128 (got %d).\n", HS);
         exit(EXIT_FAILURE);
     }
 }
@@ -855,16 +866,16 @@ inline void launch_backward_causal(bf16* q, bf16* k, bf16* v, bf16* o,
     if (HS == 64) {
         launch_backward_causal<64>(q, k, v, o, l, og, d, qg, kg, vg, B, NH, T, stream,
                                    d_precomputed);
+    } else if (HS == 128) {
+        // HS=128 backward: same kernels instantiated at D=128. The fp32 dK/dV/dQ
+        // accumulators spill to local memory (register pressure), so this is
+        // slower than HS=64 but numerically correct. Split-D staging is the
+        // perf follow-up.
+        launch_backward_causal<128>(q, k, v, o, l, og, d, qg, kg, vg, B, NH, T, stream,
+                                    d_precomputed);
     } else {
-        // HS == 128 backward is a follow-up (register pressure exceeds 256/thread
-        // without shared-memory staging for an accumulator). For now the caller
-        // (attention.cuh) gates the TK bwd path on (HS == 64 || HS == 128); when
-        // HS == 128 it'll hit this branch — handle by skipping back to scalar
-        // bwd via assert. The host code already has the scalar fallback path
-        // for arches without LLMK_USE_TK_MHA_BWD, but it's not reachable from
-        // here. Document the gap rather than silently return wrong gradients.
-        fprintf(stderr, "attention_backward: sm120 TK MHA backward supports head_dim 64 only "
-                        "(got %d). HS=128 backward is on the follow-up list.\n", HS);
+        fprintf(stderr, "attention_backward: sm120 TK MHA backward supports head_dim "
+                        "64 or 128 (got %d).\n", HS);
         exit(EXIT_FAILURE);
     }
 }
