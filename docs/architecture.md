@@ -4,6 +4,11 @@ llm.kittens is a single-binary C++/CUDA trainer. Same shape as `llm.c`, but
 every tile-shaped kernel is built on ThunderKittens (TK) primitives. Element-wise
 and gather/scatter kernels stay as plain CUDA — TK adds nothing on those workloads.
 
+Which stack actually backs each wrapper depends on the GPU build target
+(`DEVICE_ARCH`): TK on `SM90`, plain CUDA on `SM100` / `SM103`, and a
+cuBLASLt + TK + LibTorch mix on `SM120`. The exact matrix is in
+[gpu-targets.md](gpu-targets.md).
+
 This page covers the **layering rule**, the file-by-file responsibility map, the
 **allocator alignment** constraint, and where to put new code.
 
@@ -56,6 +61,11 @@ llm.kittens/
 │
 ├── train_gpt2.cu             GPT-2 / GPT-3 entrypoint, compile-ready; runtime parity pending.
 ├── train_llama3.cu           [M6 trainer/checkpoint-resume ✓ / H100 validation pending] Llama-3 entrypoint.
+├── train-sm120.sh            SM120 TinyStories launch wrapper; `--activation` / `--moa-interval`.
+├── sample_gpt2.py            PyTorch sampler for GPT-2 `.bin` checkpoints.
+├── DTSG-PReLU.md             Design report behind `-af sd-prelu`.
+├── SD-SwiGLU.md              Design note behind `-af sd-swiglu`.
+├── nfn-coverage-todo.md      Status of the NeuralFn coverage kernels in llmc/.
 ├── train_gpt2.py             PyTorch reference / .bin exporter (verbatim).
 ├── train_llama3.py           HF→.bin converter.
 ├── dev/validate_gpt2_starter_pack.py Host-only GPT-2 starter-pack artifact validator plus self-test.
@@ -83,16 +93,24 @@ llm.kittens/
 ├── llmc/                     Kernel + utility headers (the C-style API).
 │   ├── cuda_common.h         floatX = __nv_bfloat16 (locked); compile-error on FP16/FP32.
 │   ├── cuda_utils.cuh        x128, f128, stochastic_rounding (verbatim).
-│   ├── cublas_common.h       Stub. cuBLAS removed in v1.
-│   ├── matmul.cuh            [M2 fwd ✓ / M3 bwd ✓ / M8 epilogue compile] TK-backed GEMM wrapper + bias-grad reduce.
-│   ├── attention.cuh         [M2 fwd ✓ / M3 bwd ✓] TK MHA fwd/bwd with fallback for unsupported bwd shapes.
+│   ├── cublas_common.h       Stub kept for symbol-name compatibility.
+│   ├── matmul.cuh            [M2 fwd ✓ / M3 bwd ✓ / M8 epilogue compile] GEMM wrapper + bias-grad reduce. TK on SM90; CUDA on SM100/SM103; cuBLASLt/cuBLAS or TK on SM120. docs/gpu-targets.md.
+│   ├── attention.cuh         [M2 fwd ✓ / M3 bwd ✓] TK MHA fwd/bwd (SM90, SM120) with CUDA fallback kernels (SM100/SM103, unsupported shapes).
 │   ├── attention_gqa.cuh     [M6 TK fwd ✓ / supported bwd ✓] GQA + RoPE attention.
 │   ├── layernorm.cuh         [M2 fwd ✓ / M3 bwd ✓] TK LayerNorm fwd + fused-residual; TK warp-sum bwd reductions.
 │   ├── rmsnorm.cuh           [M6 ✓ / test_rmsnorm compile] Llama-3 RMSNorm: TK fwd + fused-residual, CUDA bwd.
 │   ├── rope.cuh              [M6 ✓ / test_rope compile] Llama-3 rotary embedding wrapper.
 │   ├── encoder.cuh           Token+pos embedding (verbatim plain CUDA).
 │   ├── gelu.cuh              GELU (verbatim plain CUDA).
-│   ├── swiglu.cuh            [M6 ✓ / test_swiglu compile] Llama-3 SwiGLU activation (plain CUDA).
+│   ├── swiglu.cuh            [M6 ✓ / test_swiglu compile] SwiGLU + GEGLU gated activations (plain CUDA).
+│   ├── activation_select.cuh GPT-2 `-af` selector: ActivationType, name parser, pointwise/gated dispatch, ensemble kernels, MoA candidates. docs/activations.md.
+│   ├── activations.cuh       Pointwise activation kernels incl. ReLU, SiLU, ReLU², PReLU, SD-PReLU (plain CUDA).
+│   ├── sd_swiglu.cuh         SD-SwiGLU gated activation fwd/bwd (plain CUDA).
+│   ├── mhc.cuh               Manifold-Constrained Hyper-Connection residual fwd/bwd (plain CUDA; not wired into a trainer).
+│   ├── memory.cuh            SM120 zero/copy candidates: CUDA kernel route and LibTorch C++ route.
+│   ├── libtorch_memory.cpp   LibTorch `from_blob` + `zero_()` bridge, built to build/libtorch_memory.o on SM120.
+│   ├── *_ext.cuh, losses.cuh, sampling.cuh, moe.cuh, ssm.cuh, …   NeuralFn coverage kernels; not wired into a trainer. docs/kernel-reference.md.
+│   ├── cublas_ext.cu/.cuh, cudnn_ext.cu/.cuh   Vendor-library wrapper kernels; not wired into a trainer.
 │   ├── fused_classifier.cuh  Cross-entropy + softmax + dlogits (verbatim plain CUDA).
 │   ├── adamw.cuh             AdamW step (verbatim plain CUDA).
 │   ├── global_norm.cuh       Grad-clip norm (verbatim plain CUDA).
@@ -102,8 +120,11 @@ llm.kittens/
 │   ├── outlier_detector.h, logger.h, utils.h    (all verbatim from llm.c)
 │   └── tk/                   ThunderKittens-namespace files.
 │       ├── tk_common.cuh                  Bridge: bf16 alias, TK_ALIGN, smem helper, BF16 static_assert.
-│       ├── gemm_h100.cuh                  TK bf16 GEMM in header form; opt-in bias+GELU epilogue compile-wired.
-│       ├── attention_h100.cuh             TK MHA fwd (`T % 192 == 0`) + bwd (`T % 256 == 0`) kernels
+│       ├── gemm_h100.cuh                  SM90 TK bf16 GEMM in header form; opt-in bias+GELU epilogue compile-wired.
+│       ├── gemm_sm120.cuh                 SM120 TK bf16 GEMM (warp-scope MMA, cp.async); used when SM120_USE_CUBLASLT_GEMM=0.
+│       ├── attention_h100.cuh             SM90 TK MHA fwd (`T % 192 == 0`) + bwd (`T % 256 == 0`) kernels
+│       ├── attention_sm120.cuh            SM120 TK warp-scope MHA fwd/bwd incl. packed-QKV launchers.
+│       ├── *_sm120.cuh, tk20_ext.cuh      Other SM120 TK kernels (NeuralFn coverage); not wired into a trainer.
 │       ├── attention_gqa_h100.cuh         TK GQA fwd + supported bwd [M6 partial; tile-load RoPE compile; runtime pending]
 │       ├── layernorm_tk.cuh               TK LayerNorm forward + fused-residual wrappers (✓)
 │       ├── rmsnorm_tk.cuh                 TK RMSNorm forward + fused-residual wrapper (✓ compile-ready)
@@ -118,6 +139,10 @@ llm.kittens/
 │   │   ├── test_rope.cu            RoPE smoke harness (✓ compile; runtime pending).
 │   │   ├── test_rmsnorm.cu         RMSNorm smoke harness (✓ compile; runtime pending).
 │   │   ├── test_swiglu.cu          SwiGLU smoke harness (✓ compile; runtime pending).
+│   │   ├── test_sd_swiglu.cu       SD-SwiGLU fwd/bwd + scalar-gradient parity probe (`make test_sd_swiglu`).
+│   │   ├── test_mhc.cu             MHC residual fwd/bwd smoke (`make test_mhc`).
+│   │   ├── bench_prelu.cu          PReLU forward throughput bench (`make bench_prelu DEVICE_ARCH=SM120`).
+│   │   ├── bench_sm120_*.cu        SM120 per-kernel benches: matmul, cuBLASLt epilogue algos, attention, layernorm, runtime.
 │   │   └── test_attention_gqa.cu   GQA + RoPE smoke harness (✓ compile; runtime pending).
 │   ├── data/                 Mirror of llm.c/dev/data/. Tokenizers + dataset prep.
 │   ├── test_dataloader.cpp        Host-only C++ train/eval loader format smoke.
@@ -159,8 +184,12 @@ llm.kittens/
 
 ## How a forward step flows (target state, M2+M3)
 
-This is the dependency shape of the intended forward+backward pass. Boxes are
-kernel calls; the ones currently in the tree are bold.
+This is the dependency shape of the intended forward+backward pass on `SM90`.
+Boxes are kernel calls; the ones currently in the tree are bold. The same call
+graph runs on every target with different stacks behind each box — see
+[gpu-targets.md](gpu-targets.md). The MLP activation box is `gelu_forward` for
+the default `-af gelu`; other modes are described in
+[activations.md](activations.md).
 
 ```mermaid
 flowchart LR

@@ -11,20 +11,24 @@ The order is:
 4. docs/build-and-run.md
 5. docs/cli-reference.md
 6. docs/validation-harness.md
-7. docs/kernel-reference.md
-8. docs/precision.md
-9. docs/multi-gpu.md
-10. docs/llama3.md
-11. docs/testing.md
-12. docs/porting-notes.md
-13. docs/agents.md
-14. doc/README.md
-15. doc/gemm/gemm.md
-16. doc/attention/attention.md
-17. doc/norms/norms.md
-18. doc/llama3/llama3.md
-19. .claude/skills/llm-kittens-port/SKILL.md
-20. .claude/skills/validate-h100/SKILL.md
+7. docs/gpu-targets.md
+8. docs/kernel-reference.md
+9. docs/activations.md
+10. docs/sm120-rtx5090-baseline.md
+11. docs/precision.md
+12. docs/multi-gpu.md
+13. docs/llama3.md
+14. docs/testing.md
+15. docs/porting-notes.md
+16. docs/agents.md
+17. doc/README.md
+18. doc/gemm/gemm.md
+19. doc/attention/attention.md
+20. doc/norms/norms.md
+21. doc/llama3/llama3.md
+22. SD-SwiGLU.md
+23. .claude/skills/llm-kittens-port/SKILL.md
+24. .claude/skills/validate-h100/SKILL.md
 
 
 ================================================================================
@@ -58,7 +62,10 @@ TK-backed ones.
 | How to build / run today | [`docs/build-and-run.md`](docs/build-and-run.md) |
 | Trainer / helper CLI flag reference | [`docs/cli-reference.md`](docs/cli-reference.md) |
 | H100 goal validation harness reference | [`docs/validation-harness.md`](docs/validation-harness.md) |
+| Exact kernel mix per GPU target (SM90 / SM100 / SM103 / SM120) | [`docs/gpu-targets.md`](docs/gpu-targets.md) |
 | Per-kernel mapping (TK vs verbatim from llm.c) | [`docs/kernel-reference.md`](docs/kernel-reference.md) |
+| MLP activation modes (`-af`), incl. `sd-prelu`, `sd-swiglu`, `ensemble`, `moa` | [`docs/activations.md`](docs/activations.md) |
+| RTX 5090 baseline build and timings | [`docs/sm120-rtx5090-baseline.md`](docs/sm120-rtx5090-baseline.md) |
 | BF16-only invariant and rationale | [`docs/precision.md`](docs/precision.md) |
 | ZeRO + multi-node | [`docs/multi-gpu.md`](docs/multi-gpu.md) |
 | Llama-3 (M6/M7) plan and new kernels | [`docs/llama3.md`](docs/llama3.md) |
@@ -98,18 +105,27 @@ for both projects.
 
 ## Hardware
 
-- **H100 (sm_90a)** — primary target. WGMMA + TMA + 228 KB shared mem.
-- **RTX 5090 (sm_120)** — supported only for the generic device-test path
-  (`rtx5090-device`: CUDA runtime probe plus the plain CUDA SwiGLU smoke).
-  The TK model kernels remain H100-only.
-- **A100, RTX 4090, B200** — not supported in v1. ThunderKittens has
-  experimental sm_100/103/120 support; revisit full Blackwell kernels after v1 lands.
+`DEVICE_ARCH` picks the GPU target at build time, and with it the kernel mix:
+
+| `DEVICE_ARCH` | Hardware | GEMM | GPT attention | LayerNorm forward | Other stacks |
+|---|---|---|---|---|---|
+| `SM90` (default) | H100 (`sm_90a`) | TK (WGMMA + TMA) | TK | TK | — |
+| `SM100` / `SM103` | Datacenter Blackwell (`sm_100a` / `sm_103a`) | CUDA correctness kernels | CUDA correctness kernels | CUDA | — |
+| `SM120` | RTX 50-series (`sm_120a`) | cuBLASLt + cuBLAS (or TK with `SM120_USE_CUBLASLT_GEMM=0`) | TK (warp-scope, packed QKV) | CUDA | LibTorch C++ residual-gradient zero |
+
+Embedding, bias gradients, activations, the classifier, the gradient norm and
+AdamW are plain CUDA on every target. The operator-by-operator matrix,
+per-shape GEMM routing and build knobs are in
+[`docs/gpu-targets.md`](docs/gpu-targets.md).
+
+A100 and RTX 4090 are not supported in v1.
 
 The goal harness enforces this at runtime: `scripts/validate_goal_h100.sh
 preflight` and `cuda-runtime` target H100/sm90-class devices by default. Set
-`DEVICE_TEST_TARGET=rtx5090` for the RTX 5090 device-test probe path, or run
-`scripts/validate_goal_h100.sh rtx5090-device`, which forces `DEVICE_ARCH=SM120`.
-That path is not valid completion evidence for the unchecked H100 gates in
+`DEVICE_TEST_TARGET=blackwell` and `DEVICE_ARCH=SM100|SM103` for Blackwell
+datacenter probes, or `DEVICE_TEST_TARGET=rtx5090` and `DEVICE_ARCH=SM120` for
+RTX 5090 probes. These paths are not valid completion evidence for the unchecked
+H100 performance/parity gates in
 [`goal.md`](goal.md).
 
 ## Precision
@@ -127,7 +143,16 @@ make
 
 # Or set TK_ROOT explicitly:
 make TK_ROOT=/path/to/ThunderKittens
+
+# RTX 50-series build (links cuBLAS/cuBLASLt and LibTorch by default):
+make train_gpt2cu DEVICE_ARCH=SM120
 ```
+
+The default target is `DEVICE_ARCH=SM90`. What each target links and which
+kernel stack backs each operator is in
+[`docs/gpu-targets.md`](docs/gpu-targets.md). The GPT-2 trainer's MLP
+activation is selectable with `-af` (default `gelu`); see
+[`docs/activations.md`](docs/activations.md).
 
 `make` (default) builds `test_matmul`, `train_gpt2cu`, and `test_gpt2cu`.
 `gpt2_validate` is the forward-only GPT-2 loss gate; `profile_gpt2cu` is
@@ -205,11 +230,12 @@ including `<binary> smoke OK`, `CUDA runtime check passed.`, `gpt2_validate OK`,
 and `test_gpt2cu OK`, rather than relying only on process exit status.
 Use `scripts/validate_goal_h100.sh host-core` on local machines that can compile
 and run host-only checks but do not have a working CUDA runtime.
-Use `scripts/validate_goal_h100.sh rtx5090-device` on an RTX 5090 host to build
-the generic CUDA probes with `DEVICE_ARCH=SM120` and run the CUDA runtime plus
-plain CUDA SwiGLU smoke. `ALLOW_NON_H100=1` may still be used with the
-`preflight` and `cuda-runtime` probes only for dry debugging on unsupported GPUs;
-real runtime gates still require H100/sm90-class hardware.
+Use `scripts/validate_goal_h100.sh blackwell-compile` for the Blackwell model
+compile matrix. On target hardware, use `blackwell-device` for B200/GB200-class
+probes or `rtx5090-device` for RTX 5090 probes. `ALLOW_NON_H100=1` may still be
+used with the `preflight` and `cuda-runtime` probes only for dry debugging on
+unsupported GPUs; real H100 performance/parity gates still require
+H100/sm90-class hardware.
 `goal-complete` refuses to run with that override set.
 On a target machine where every remaining `goal.md` gate should run in one
 intentional pass, use
@@ -347,7 +373,7 @@ llm.kittens/
 │   ├── validate_log_tools.py  host-only training-log expected-metric pass/fail smoke
 │   ├── validate_llama3_converter.py  host-only Llama write_model header/payload smoke
 │   ├── validate_nccl_source.py  host-only NCCL/ZeRO runtime-contract source guard
-│   ├── validate_build_contracts.py  host-only BF16/H100/TK build-contract source guard
+│   ├── validate_build_contracts.py  host-only BF16/Hopper+Blackwell/TK build-contract source guard
 │   ├── validate_epilogue_source.py  host-only GPT-2 bias+GELU epilogue/profile source guard
 │   ├── validate_gqa_source.py  host-only GQA/RoPE routing source guard
 │   ├── validate_runtime_markers.py  host-only runtime success-marker source guard
@@ -370,6 +396,10 @@ explanation in [`docs/architecture.md`](docs/architecture.md).
 
 ## What changed vs. llm.c
 
+The llm.kittens column describes the default `SM90` build. Other GPU targets
+swap the stack behind the same wrappers; see
+[`docs/gpu-targets.md`](docs/gpu-targets.md).
+
 | Component | llm.c | llm.kittens |
 |---|---|---|
 | Matmul | cuBLASLt (with bias + GELU epilogue fusion) | TK H100 bf16 GEMM (`A*B^T` model-weight path); default bias/GELU are separate passes, with opt-in GPT-2 MLP bias+GELU epilogue compile-wired behind `-ge 1` |
@@ -378,10 +408,11 @@ explanation in [`docs/architecture.md`](docs/architecture.md).
 | LayerNorm forward | hand-written CUDA | TK layernorm (forked, dropout removed, `D` re-templated) |
 | LayerNorm backward | hand-written CUDA | hand-written CUDA accumulator with TK warp reductions |
 | Encoder, GELU, SwiGLU, fused_classifier, AdamW, global_norm | plain CUDA | plain CUDA, **kept verbatim from llm.c** |
+| GPT-2 MLP activation | GELU | selectable with `-af`: `gelu`, `relu`, `silu`, `relu2`, `prelu`, `sd-prelu`, `sd-swiglu`, `swiglu`, `geglu`, `ensemble`, `moa` (plain CUDA) |
 | ZeRO / multi-node init | plain CUDA + NCCL | ZeRO-0/1/2/3 and NCCL init wired; ZeRO-3 parameter shards all-gather into the current full compute layout; H100/NCCL validation pending |
 | Precision | BF16 / FP16 / FP32 | BF16 only |
 | Allocator alignment | 16 bytes | 128 bytes (TMA descriptors) |
-| Build | nvcc + cuBLAS + cuBLASLt + (optional) cuDNN | nvcc + TK headers, single binary |
+| Build | nvcc + cuBLAS + cuBLASLt + (optional) cuDNN | nvcc + TK headers, single binary (`SM120` additionally links cuBLAS/cuBLASLt and LibTorch by default) |
 
 The principle: **TK earns its keep on tile-MMA ops** (GEMM, MHA, LayerNorm).
 Everywhere else, `llm.c`'s plain CUDA kernels are kept verbatim — TK adds
@@ -397,6 +428,7 @@ MIT, matching `llm.c` and ThunderKittens.
   for this project. Most of `llmc/*` is ported verbatim.
 - [HazyResearch/ThunderKittens](https://github.com/HazyResearch/ThunderKittens)
   — the kernel framework everything tile-shaped is built on.
+
 
 ================================================================================
 ## 2. goal.md
@@ -430,14 +462,14 @@ Legend: ✅ done · 🟡 partial · ⬜ not started.
 
 ## M1 — Skeleton (✅ done)
 
-- [x] `Makefile` — `sm_90a`, `c++20`, `--use_fast_math`, TK include paths, BF16-only, NCCL/MPI optional, GPU-capability sniff with warning. See [`docs/build-and-run.md`](docs/build-and-run.md).
+- [x] `Makefile` — `sm_90a` plus Blackwell `sm_100a`/`sm_103a`/`sm_120a`, `c++20`, `--use_fast_math`, TK include paths, BF16-only, NCCL/MPI optional, GPU-capability sniff with warning. See [`docs/build-and-run.md`](docs/build-and-run.md).
 - [x] `llmc/cuda_common.h` — `floatX = __nv_bfloat16` locked; compile error if `ENABLE_FP16`/`ENABLE_FP32` is defined.
 - [x] `llmc/cuda_utils.cuh` — `x128`, `f128`, `stochastic_rounding` ported verbatim from llm.c.
 - [x] `llmc/cublas_common.h` — kept as a stub; cuBLAS is removed in v1.
 - [x] Verbatim element-wise ports from llm.c: `encoder.cuh`, `gelu.cuh`, `fused_classifier.cuh`, `adamw.cuh`, `global_norm.cuh`.
 - [x] `zero.cuh` — NCCL + ZeRO-0/1/2/3 and MPI/TCP/FS init are wired. ZeRO-3 owns a local parameter shard, updates that shard, and all-gathers into the existing full compute layout; full compute and gradient buffers are still allocated by the current kernels.
 - [x] Utility headers: `dataloader.h` (extended to dispatch GPT-2 uint16 and Llama-3 uint32 training/eval files by header magic), plus verbatim `tokenizer.h`, `sampler.h`, `schedulers.h`, `rand.h`, `mfu.h`, `outlier_detector.h`, `logger.h`, `utils.h`. `dev/test_dataloader.cpp` exercises both training and eval formats without CUDA.
-- [x] `llmc/tk/tk_common.cuh` — `bf16` aliases, `TK_ALIGN = 128` (TMA-aligned allocator constant), `tk_set_max_dynamic_smem`, hard `static_assert` on `floatX == __nv_bfloat16`, hard `#error` if `KITTENS_SM90` is undefined.
+- [x] `llmc/tk/tk_common.cuh` — `bf16` aliases, `TK_ALIGN = 128` (TMA-aligned allocator constant), `tk_set_max_dynamic_smem`, hard `static_assert` on `floatX == __nv_bfloat16`, hard `#error` unless one supported TK architecture macro (`KITTENS_SM90`, `KITTENS_SM100`, `KITTENS_SM103`, or `KITTENS_SM120`) is defined.
 - [x] `dev/data/` — full mirror of `llm.c/dev/data/` (`tinyshakespeare.py`, `tinystories.py`, `fineweb.py`, `fineweb.sh`, `edu_fineweb.sh`, `hellaswag.py`, `mmlu.py`, `data_common.py`, `README.md`). `dev/validate_data_artifacts.py` validates prepared GPT-2/Llama train and eval `.bin` metadata without CUDA; `--self-test` writes synthetic GPT/Llama train/eval artifacts and checks expected parser failures.
 - [x] `dev/download_starter_pack.sh` — fetches `gpt2_tokenizer.bin`, `gpt2_124M.bin`, `gpt2_124M_bf16.bin`, `gpt2_124M_debug_state.bin` from Karpathy's HF mirror. `dev/validate_gpt2_starter_pack.py` verifies the tokenizer, fp32/BF16 checkpoint metadata, and debug-state payload shape/size without CUDA; `--self-test` writes tiny synthetic starter-pack artifacts and checks expected parser failures.
 - [x] `requirements.txt` — `tqdm`, `numpy<2`, `torch`, `tiktoken`, `transformers`, `datasets`, `requests`.
@@ -453,11 +485,11 @@ What is done:
 - [x] `llmc/tk/attention_h100.cuh` + `llmc/attention.cuh` — TK MHA forward fast path for `T % 192 == 0`, plus padded TK dispatch for other sequence lengths (including GPT-2 `T=1024`). Keeps the verbatim llm.c QKV permute/unpermute glue.
 - [x] `llmc/layernorm.cuh` — llm.c LayerNorm / fused residual / backward correctness baseline ported so the GPT-2 trainer API compiles. Forward and fused-residual forward now dispatch to the TK fork for supported widths; CUDA baseline remains as fallback.
 - [x] `llmc/tk/layernorm_tk.cuh` — TK LayerNorm forward fork compile-wired for widths `{768, 1024, 1280, 1600, 2048, 4096}`. Dropout stripped, internal sync removed, `cudaStream_t` launchers added, and `mean`/`rstd` saved for GPT-2 backward.
-- [x] `train_gpt2.cu` — ported from llm.c, cuBLAS/cuDNN paths stripped, matmul/attention/layernorm call sites routed through local wrappers, default GELU path kept as explicit `matmul_forward` + `gelu_forward`, 128-byte parameter-offset assertions added, CLI preserved. `-ge 1` now opts GPT-2 MLP up-projection into the TK finish-path bias+GELU epilogue; default remains `0` until H100 numerics are validated.
+- [x] `train_gpt2.cu` — ported from llm.c, cuBLAS/cuDNN paths stripped, matmul/attention/layernorm call sites routed through local wrappers, 128-byte parameter-offset assertions added, CLI preserved. `-ge 1` opts GPT-2 MLP up-projection into the TK finish-path bias+GELU epilogue; SM120 defaults to `-ge 1` and `-w 0` after RTX 5090 smoke timing, while non-SM120 keeps the explicit `matmul_forward` + `gelu_forward` default until H100 numerics are validated. The restored RTX 5090 speed baseline is documented in [`docs/sm120-rtx5090-baseline.md`](docs/sm120-rtx5090-baseline.md).
 - [x] `dev/cuda/test_matmul.cu` — GEMM smoke test. Sweeps three forward shapes (1024³ square, GPT-2 124M MLP up `4096×3072×768`, GPT-2 124M LM head `4096×50304×768`), the opt-in forward bias+GELU epilogue shape, plus overwrite and accumulated dWeight `A^T*B` shapes, comparing against naive bf16 references with FP32 accumulation. Tolerance `0.5` (loose because bf16 + K=768/1024).
-- [x] `dev/cuda/test_attention.cu` — GPT-style MHA smoke harness with an independent CPU reference for packed Q/K/V, causal forward, and packed Q/K/V gradients. It covers direct TK forward with fallback backward at `T=192`, and padded TK forward plus supported-shape TK backward at `T=256`. Compile-checked with `make test_attention NO_MULTI_GPU=1 NO_USE_MPI=1 FORCE_NVCC_O=0`; run the smoke test on the target GPU runtime for numerical validation.
-- [x] `dev/cuda/test_layernorm.cu` — GPT-style LayerNorm smoke harness with an independent CPU reference for forward, fused residual+LayerNorm forward, saved `mean`/`rstd`, and backward `+=` accumulation into `dinp`, `dweight`, and `dbias`. Compile-checked with `make test_layernorm NO_MULTI_GPU=1 NO_USE_MPI=1 FORCE_NVCC_O=0`; run the smoke test on the target GPU runtime for numerical validation.
-- [x] `dev/cuda/gpt2_validate.cu` + `make gpt2_validate` — forward-only M2 validation binary. It loads `gpt2_124M_debug_state.bin`, runs `gpt2_validate()` on the reference batch, and checks the forward loss without entering backward or AdamW. Compile-checked with `make gpt2_validate NO_MULTI_GPU=1 NO_USE_MPI=1 FORCE_NVCC_O=0`; run it with the debug-state binary on the target GPU runtime.
+- [x] `dev/cuda/test_attention.cu` — GPT-style MHA smoke harness with an independent CPU reference for packed Q/K/V, causal forward, and packed Q/K/V gradients. It covers direct TK forward with fallback backward at `T=192`, and padded TK forward plus supported-shape TK backward at `T=256`. Compile-checked with `make test_attention NO_MULTI_GPU=1 NO_USE_MPI=1 FORCE_NVCC_O=0`; H100 numerical validation remains pending.
+- [x] `dev/cuda/test_layernorm.cu` — GPT-style LayerNorm smoke harness with an independent CPU reference for forward, fused residual+LayerNorm forward, saved `mean`/`rstd`, and backward `+=` accumulation into `dinp`, `dweight`, and `dbias`. Compile-checked with `make test_layernorm NO_MULTI_GPU=1 NO_USE_MPI=1 FORCE_NVCC_O=0`; H100 numerical validation remains pending.
+- [x] `dev/cuda/gpt2_validate.cu` + `make gpt2_validate` — forward-only M2 validation binary. It loads `gpt2_124M_debug_state.bin`, runs `gpt2_validate()` on the reference batch, and checks the forward loss without entering backward or AdamW. Compile-checked with `make gpt2_validate NO_MULTI_GPU=1 NO_USE_MPI=1 FORCE_NVCC_O=0`; H100 forward-loss validation remains pending.
 - [x] `make all` — builds `test_matmul`, `train_gpt2cu`, and `test_gpt2cu` with the current compile-ready GPT-2 path.
 
 What remains:
@@ -517,9 +549,9 @@ This is the highest-risk milestone — the GQA + RoPE-fused attention kernel has
 - [x] `llmc/rope.cuh` + `llmc/tk/rope_tk.cuh` — wrap `ThunderKittens/kernels/rotary/rotary.cu`. Backward is the inverse rotation (`sin -> -sin`). `dev/cuda/test_rope.cu` now checks HS=64 and HS=128 forward/backward against an independent CPU reference. Compile-checked with `make test_rope NO_MULTI_GPU=1 NO_USE_MPI=1 FORCE_NVCC_O=0`.
 - [x] `llmc/swiglu.cuh` — plain CUDA forward/backward for `out = silu(gate) * up`. `dev/cuda/test_swiglu.cu` checks forward, `dgate`, and `dup` against an independent CPU reference. Compile-checked with `make test_swiglu NO_MULTI_GPU=1 NO_USE_MPI=1 FORCE_NVCC_O=0`.
 - [ ] `llmc/attention_gqa.cuh` + `llmc/tk/attention_gqa_h100.cuh` — **new TK kernel**. TK causal forward and supported-shape TK backward paths have landed for BF16 H100 shapes, mapping query heads to shared KV heads with `n_rep = n_q / n_kv` and accumulating `dK`/`dV` into KV-head buffers. For shapes where both TK forward and TK backward are available, `attention_gqa.cuh` keeps saved Q/K unrotated and `attention_gqa_h100.cuh` applies RoPE to Q/K after the TK tile loads before WGMMA; the wrapper then inverse-rotates `dQ`/`dK` during packed-gradient unpermute before writing `dinp`. Unsupported/fallback shapes still use fused Q/K materialization and packed-gradient unpermute. `scripts/validate_goal_h100.sh gqa-runtime` is the dedicated H100 gate for the CPU reference plus CUDA/TK smoke comparison. Runtime numerical validation on H100 remains pending.
-- [x] `dev/cuda/test_attention_gqa.cu` — GQA + RoPE forward/backward smoke harness with an independent CPU reference for packed Llama Q/K/V, RoPE, causal GQA softmax, and packed gradients. It now covers and prints explicit success markers for a `T=128` TK-forward/fallback-backward case plus a `T=256` supported-shape TK-backward case. Compile-checked with `make test_attention_gqa NO_MULTI_GPU=1 NO_USE_MPI=1 FORCE_NVCC_O=0`; run the smoke test on the target GPU runtime for numerical validation.
+- [x] `dev/cuda/test_attention_gqa.cu` — GQA + RoPE forward/backward smoke harness with an independent CPU reference for packed Llama Q/K/V, RoPE, causal GQA softmax, and packed gradients. It now covers and prints explicit success markers for a `T=128` TK-forward/fallback-backward case plus a `T=256` supported-shape TK-backward case. Compile-checked with `make test_attention_gqa NO_MULTI_GPU=1 NO_USE_MPI=1 FORCE_NVCC_O=0`; H100 runtime comparison remains pending.
 - [x] `dev/validate_attention_gqa_reference.py` — CPU-only PyTorch reference check for the same `B=1 T=128` and `B=1 T=256` GQA/RoPE smoke shapes. It compares materialized-RoPE attention with repeated KV heads against a grouped/tile-load-style formulation, including backward gradients into packed Q/K/V, without initializing CUDA.
-- [x] `train_llama3.cu` — sibling to `train_gpt2.cu`. Compile-ready trainer loop has landed: `LlamaConfig`, parameter layout, descriptor parser for `llama3:1B`, `llama3:8B`, `llama3.1:8B`, header magic `20240803` v5 parsing, host-side checkpoint payload-size validation, random/checkpoint initialization, Llama forward/backward/update, val/HellaSwag eval wiring, rank-0 `main.log` metric logging, AdamW, grad norm, ZeRO-0/1/2 reduction hooks, rank-0 model checkpoint files, per-rank optimizer/dataloader state files, and `-y 1` resume from the latest completed checkpoint. Runtime validation should be run on the intended H100 target with a matching CUDA driver/runtime.
+- [x] `train_llama3.cu` — sibling to `train_gpt2.cu`. Compile-ready trainer loop has landed: `LlamaConfig`, parameter layout, descriptor parser for `llama3:1B`, `llama3:8B`, `llama3.1:8B`, header magic `20240803` v5 parsing, host-side checkpoint payload-size validation, random/checkpoint initialization, Llama forward/backward/update, val/HellaSwag eval wiring, rank-0 `main.log` metric logging, AdamW, grad norm, ZeRO-0/1/2 reduction hooks, rank-0 model checkpoint files, per-rank optimizer/dataloader state files, and `-y 1` resume from the latest completed checkpoint. H100 runtime validation remains pending.
 - [x] `train_llama3.py` — Python helper. Port `from_pretrained_llama3_hf` and `write_model` from `llm.c/train_llama3.py:850-920`. `dev/validate_llama3_converter.py` validates the tiny `write_model` header, BF16 payload order, and host-only C++ dry-parse path without gated HF weights.
 - [x] `dev/download_llama3.py` — produces `llama3.1_8B_bf16.bin` from HF `meta-llama/Meta-Llama-3.1-8B`. Requires `huggingface-cli login`; runtime conversion still needs HF access and GPU memory. Post-write validation now checks the llm.kittens header, expected payload size, hidden-dim metadata, and optionally `train_llama3cu -e CHECKPOINT -x 0`; `--cpp-zero-stage` and `--cpp-processes` route that C++ dry-run through host-only ZeRO layouts. `--write-synthetic-checkpoint` creates a tiny deterministic BF16 Llama checkpoint for repeatable parser and ZeRO layout smoke tests.
 - [x] `scripts/run_llama3_1B.sh` — B=32, T=2048, LR=3e-4, warmup=2000, cosine→0.1, defaulting to Llama-tokenized FineWeb-edu 100B paths. It passes `-x "$MAX_STEPS"` and derives `DONE_*` from that value; runtime awaits H100 validation and TK GQA numerical validation.
@@ -543,13 +575,13 @@ This is the highest-risk milestone — the GQA + RoPE-fused attention kernel has
 - [x] [`llms.txt`](llms.txt) and [`llms-full.txt`](llms-full.txt).
 - [x] [`CHANGELOG.md`](CHANGELOG.md).
 - [x] Repo-local agent skills under [`.claude/skills/`](.claude/skills/).
-- [x] `scripts/validate_goal_h100.sh` — executable H100 validation harness for the remaining runtime gates: preflight, compile, launch/Python syntax, source-level CUDA/NCCL/ZeRO, GQA/RoPE source-contract, BF16/H100/TK build-contract, GELU-epilogue source-contract, profile-gate source-contract, Llama conversion source-contract, rank-0 training-log evidence, launch-script, and runtime-marker contract guards, synthetic and prepared-data artifact metadata checks, host-only C++ dataloader smoke, CPU-only GQA/RoPE reference checks, synthetic profile parser/threshold checks, synthetic training-log verifier checks, synthetic Llama converter writer smoke, synthetic Llama checkpoint parser smoke, synthetic GPT-2 starter-pack checks, real gated HF Llama-3.1 8B conversion/validation, CUDA runtime probe, GPT-2 starter-pack validation, kernel smoke tests, GPT-2 validation/parity, GPT/Llama dry-run/resume smoke, Llama checkpoint artifact header checks, host-only ZeRO-2/3 layout dry-run checks, standalone ZeRO shard offset validation, ZeRO request guard checks, ZeRO-3 runtime smoke, rank-0 training-log verification for GPT-2 smoke, Llama resume, and long runs, profiling, guarded completion, and final-artifact/log validation for full-run phases. `host-core`/`all-local` aggregates the non-CUDA-runtime host-side gates for intentional compile/tooling coverage; `rtx5090-device` is a separate generic CUDA device-test path for RTX 5090/sm_120 that does not count as H100 goal evidence.
+- [x] `scripts/validate_goal_h100.sh` — executable H100 validation harness for the remaining runtime gates: preflight, compile, launch/Python syntax, source-level CUDA/NCCL/ZeRO, GQA/RoPE source-contract, BF16/Hopper+Blackwell/TK build-contract, GELU-epilogue source-contract, profile-gate source-contract, Llama conversion source-contract, rank-0 training-log evidence, launch-script, and runtime-marker contract guards, synthetic and prepared-data artifact metadata checks, host-only C++ dataloader smoke, CPU-only GQA/RoPE reference checks, synthetic profile parser/threshold checks, synthetic training-log verifier checks, synthetic Llama converter writer smoke, synthetic Llama checkpoint parser smoke, synthetic GPT-2 starter-pack checks, real gated HF Llama-3.1 8B conversion/validation, CUDA runtime probe, GPT-2 starter-pack validation, kernel smoke tests, GPT-2 validation/parity, GPT/Llama dry-run/resume smoke, Llama checkpoint artifact header checks, host-only ZeRO-2/3 layout dry-run checks, standalone ZeRO shard offset validation, ZeRO request guard checks, ZeRO-3 runtime smoke, rank-0 training-log verification for GPT-2 smoke, Llama resume, and long runs, profiling, guarded completion, and final-artifact/log validation for full-run phases. `host-core`/`all-local` aggregates the non-CUDA-runtime host-side gates for intentional compile/tooling coverage; `blackwell-compile` builds the Blackwell model/smoke matrix, while `blackwell-device` and `rtx5090-device` are separate device-test paths that do not count as H100 performance/parity evidence.
 - [x] `dev/validate_training_log.py` — host-only `main.log` verifier for GPT-2 smoke, Llama resume, and long H100 phases. It checks final train/validation/eval steps, finite metrics, optional published/threshold values, and train-loss decrease where required after the launched job completes.
 - [x] `dev/compare_training_logs.py` — host-only first-100-step loss-curve comparator for the M5 two-node sanity gate. The harness uses it with `--require-decrease` so both compared train-loss curves must decrease over the selected window.
 - [x] `dev/validate_log_tools.py` — synthetic host-only smoke for the training-log validator and two-node loss-curve comparator. It exercises passing logs plus failing loss-decrease, max-val-loss, expected val/eval tolerance, final-step, relative-tolerance, and non-decreasing curve cases.
-- [x] `dev/validate_goal_replay.py` — synthetic host-only captured-evidence smoke for the validate-only harness paths. It writes temporary preflight/runtime marker logs, rank-0 training logs, full-run launch logs, two-node curve logs, Llama checkpoint artifacts, profile CSVs for both GELU modes, and a synthetic Llama checkpoint, then runs the replay branches and `goal-complete-prereqs` against them. It also checks negative evidence cases for `ALLOW_NON_H100`, missing explicit thresholds, missing GQA runtime markers, missing ZeRO-3 smoke stage evidence, missing GPT-2 full-run launch evidence, missing fused profile evidence, stale Llama-1B stability eval steps, missing profile CSV evidence, and stale H100 logs being reused as RTX 5090 device-test evidence.
+- [x] `dev/validate_goal_replay.py` — synthetic host-only captured-evidence smoke for the validate-only harness paths. It writes temporary preflight/runtime marker logs, rank-0 training logs, full-run launch logs, two-node curve logs, Llama checkpoint artifacts, profile CSVs for both GELU modes, and a synthetic Llama checkpoint, then runs the replay branches and `goal-complete-prereqs` against them. It also checks negative evidence cases for `ALLOW_NON_H100`, missing explicit thresholds, missing GQA runtime markers, missing ZeRO-3 smoke stage evidence, missing GPT-2 full-run launch evidence, missing fused profile evidence, stale Llama-1B stability eval steps, missing profile CSV evidence, and stale H100 logs being reused as Blackwell or RTX 5090 device-test evidence.
 - [x] `dev/validate_launch_scripts.py` — host-only launch-script guard that keeps `MAX_STEPS`, trainer step-count arguments, `DONE_*`, and full-run `run.log` launch metadata contracts aligned.
-- [x] `dev/validate_build_contracts.py` — host-only source guard that keeps the BF16/H100/TK build contract aligned: Makefile default `sm_90a`, opt-in `sm_120a` only for generic RTX 5090 device probes, C++20, TK include paths, `KITTENS_SM90`/`KITTENS_SM120` architecture flags, `ENABLE_BF16`, no FP16/FP32/cuBLAS/cuBLASLt/cuDNN build flags, BF16 `floatX`, TK bridge static guards, 128-byte alignment, dynamic shared-memory opt-in, and the empty cuBLAS shim.
+- [x] `dev/validate_build_contracts.py` — host-only source guard that keeps the BF16/Hopper+Blackwell/TK build contract aligned: Makefile default `sm_90a`, opt-in `sm_100a`/`sm_103a`/`sm_120a`, C++20, TK include paths, `KITTENS_SM90`/`KITTENS_SM100`/`KITTENS_SM103`/`KITTENS_SM120` architecture flags, `ENABLE_BF16`, SM120-only cuBLASLt fallback linkage, no FP16/FP32/cuDNN build flags, BF16 `floatX`, TK bridge static guards, 128-byte alignment, dynamic shared-memory opt-in, and the empty cuBLAS shim.
 - [x] `dev/validate_epilogue_source.py` — host-only source guard that keeps the optional GPT-2 bias+GELU epilogue aligned across the TK GEMM template, `llmc/matmul.cuh`, `train_gpt2.cu` `-ge` routing/fallback, profile `--gelu-fusion`, larger-model launch scripts, and `test_matmul` smoke coverage.
 - [x] `dev/validate_gqa_source.py` — host-only source guard for the custom GQA/RoPE path. It keeps tile-load RoPE routing limited to TK forward+backward shapes, checks GQA query-to-KV head mapping and shape gates, requires supported-shape TK backward to receive RoPE tables and still inverse-rotate packed `dQ`/`dK` gradients afterward, and ties the T=128 fallback-bwd/T=256 TK-bwd smoke plus CPU reference coverage to the source contract.
 - [x] `dev/validate_runtime_markers.py` — host-only source guard that keeps CUDA runtime, kernel-smoke, GPT-2 validation, and GQA runtime success markers aligned with the harness assertions.
@@ -573,8 +605,9 @@ This is the highest-risk milestone — the GQA + RoPE-fused attention kernel has
 ## Out of scope for v1
 
 - FP16 and FP32 activations (TK H100 GEMM/MHA are bf16-only; re-introducing them is v2 work).
-- A100 / RTX 4090 / B200 backends, plus full RTX 5090 TK/model-kernel support. RTX 5090 is supported only for the generic CUDA device-test path.
+- A100 / RTX 4090 backends, plus optimized B200/GB200/RTX 5090 TK model kernels. Blackwell builds are supported through CUDA correctness fallbacks for Hopper-only kernels.
 - FP8 / int8 / mxfp8 (TK ships H100 kernels for these; this is the more interesting v2 story than FP16/FP32).
+
 
 ================================================================================
 ## 3. docs/architecture.md
@@ -585,6 +618,11 @@ This is the highest-risk milestone — the GQA + RoPE-fused attention kernel has
 llm.kittens is a single-binary C++/CUDA trainer. Same shape as `llm.c`, but
 every tile-shaped kernel is built on ThunderKittens (TK) primitives. Element-wise
 and gather/scatter kernels stay as plain CUDA — TK adds nothing on those workloads.
+
+Which stack actually backs each wrapper depends on the GPU build target
+(`DEVICE_ARCH`): TK on `SM90`, plain CUDA on `SM100` / `SM103`, and a
+cuBLASLt + TK + LibTorch mix on `SM120`. The exact matrix is in
+[gpu-targets.md](gpu-targets.md).
 
 This page covers the **layering rule**, the file-by-file responsibility map, the
 **allocator alignment** constraint, and where to put new code.
@@ -616,7 +654,8 @@ shape: take raw `floatX*` buffers (where `floatX = __nv_bfloat16` is locked) and
 a `cudaStream_t`. No TK templates leak through this boundary.
 
 The bridge file [`llmc/tk/tk_common.cuh`](../llmc/tk/tk_common.cuh) hard-asserts
-the BF16 constraint, requires `KITTENS_SM90`, and provides:
+the BF16 constraint, requires one supported TK architecture macro
+(`KITTENS_SM90`, `KITTENS_SM100`, `KITTENS_SM103`, or `KITTENS_SM120`), and provides:
 
 - `llmk::bf16` aliasing `kittens::bf16` (which itself aliases `__nv_bfloat16`).
 - `llmk::to_bf16(...)` reinterpret-cast helpers.
@@ -627,7 +666,7 @@ the BF16 constraint, requires `KITTENS_SM90`, and provides:
 
 ```
 llm.kittens/
-├── Makefile                  Build (sm_90a, c++20, BF16, TK include paths). docs/build-and-run.md.
+├── Makefile                  Build (sm_90a/sm_100a/sm_103a/sm_120a, c++20, BF16, TK include paths). docs/build-and-run.md.
 ├── README.md                 Project story.
 ├── goal.md                   Master TODO. Single source of truth.
 ├── CHANGELOG.md              Append-only history.
@@ -637,6 +676,11 @@ llm.kittens/
 │
 ├── train_gpt2.cu             GPT-2 / GPT-3 entrypoint, compile-ready; runtime parity pending.
 ├── train_llama3.cu           [M6 trainer/checkpoint-resume ✓ / H100 validation pending] Llama-3 entrypoint.
+├── train-sm120.sh            SM120 TinyStories launch wrapper; `--activation` / `--moa-interval`.
+├── sample_gpt2.py            PyTorch sampler for GPT-2 `.bin` checkpoints.
+├── DTSG-PReLU.md             Design report behind `-af sd-prelu`.
+├── SD-SwiGLU.md              Design note behind `-af sd-swiglu`.
+├── nfn-coverage-todo.md      Status of the NeuralFn coverage kernels in llmc/.
 ├── train_gpt2.py             PyTorch reference / .bin exporter (verbatim).
 ├── train_llama3.py           HF→.bin converter.
 ├── dev/validate_gpt2_starter_pack.py Host-only GPT-2 starter-pack artifact validator plus self-test.
@@ -646,7 +690,7 @@ llm.kittens/
 ├── dev/validate_log_tools.py Host-only training-log validator expected-metric and pass/fail smoke.
 ├── dev/validate_llama3_converter.py Host-only Llama write_model header/payload validator.
 ├── dev/validate_nccl_source.py Host-only source guard for brittle NCCL count, stream-order, and ZeRO runtime contracts.
-├── dev/validate_build_contracts.py Host-only source guard for BF16/H100/TK build contracts.
+├── dev/validate_build_contracts.py Host-only source guard for BF16/Hopper+Blackwell/TK build contracts.
 ├── dev/validate_epilogue_source.py Host-only source guard for the opt-in GPT-2 bias+GELU epilogue and profile mode.
 ├── dev/validate_gqa_source.py Host-only source guard for GQA/RoPE routing and coverage contracts.
 ├── dev/validate_runtime_markers.py Host-only source guard for runtime success-marker contracts.
@@ -664,16 +708,24 @@ llm.kittens/
 ├── llmc/                     Kernel + utility headers (the C-style API).
 │   ├── cuda_common.h         floatX = __nv_bfloat16 (locked); compile-error on FP16/FP32.
 │   ├── cuda_utils.cuh        x128, f128, stochastic_rounding (verbatim).
-│   ├── cublas_common.h       Stub. cuBLAS removed in v1.
-│   ├── matmul.cuh            [M2 fwd ✓ / M3 bwd ✓ / M8 epilogue compile] TK-backed GEMM wrapper + bias-grad reduce.
-│   ├── attention.cuh         [M2 fwd ✓ / M3 bwd ✓] TK MHA fwd/bwd with fallback for unsupported bwd shapes.
+│   ├── cublas_common.h       Stub kept for symbol-name compatibility.
+│   ├── matmul.cuh            [M2 fwd ✓ / M3 bwd ✓ / M8 epilogue compile] GEMM wrapper + bias-grad reduce. TK on SM90; CUDA on SM100/SM103; cuBLASLt/cuBLAS or TK on SM120. docs/gpu-targets.md.
+│   ├── attention.cuh         [M2 fwd ✓ / M3 bwd ✓] TK MHA fwd/bwd (SM90, SM120) with CUDA fallback kernels (SM100/SM103, unsupported shapes).
 │   ├── attention_gqa.cuh     [M6 TK fwd ✓ / supported bwd ✓] GQA + RoPE attention.
 │   ├── layernorm.cuh         [M2 fwd ✓ / M3 bwd ✓] TK LayerNorm fwd + fused-residual; TK warp-sum bwd reductions.
 │   ├── rmsnorm.cuh           [M6 ✓ / test_rmsnorm compile] Llama-3 RMSNorm: TK fwd + fused-residual, CUDA bwd.
 │   ├── rope.cuh              [M6 ✓ / test_rope compile] Llama-3 rotary embedding wrapper.
 │   ├── encoder.cuh           Token+pos embedding (verbatim plain CUDA).
 │   ├── gelu.cuh              GELU (verbatim plain CUDA).
-│   ├── swiglu.cuh            [M6 ✓ / test_swiglu compile] Llama-3 SwiGLU activation (plain CUDA).
+│   ├── swiglu.cuh            [M6 ✓ / test_swiglu compile] SwiGLU + GEGLU gated activations (plain CUDA).
+│   ├── activation_select.cuh GPT-2 `-af` selector: ActivationType, name parser, pointwise/gated dispatch, ensemble kernels, MoA candidates. docs/activations.md.
+│   ├── activations.cuh       Pointwise activation kernels incl. ReLU, SiLU, ReLU², PReLU, SD-PReLU (plain CUDA).
+│   ├── sd_swiglu.cuh         SD-SwiGLU gated activation fwd/bwd (plain CUDA).
+│   ├── mhc.cuh               Manifold-Constrained Hyper-Connection residual fwd/bwd (plain CUDA; not wired into a trainer).
+│   ├── memory.cuh            SM120 zero/copy candidates: CUDA kernel route and LibTorch C++ route.
+│   ├── libtorch_memory.cpp   LibTorch `from_blob` + `zero_()` bridge, built to build/libtorch_memory.o on SM120.
+│   ├── *_ext.cuh, losses.cuh, sampling.cuh, moe.cuh, ssm.cuh, …   NeuralFn coverage kernels; not wired into a trainer. docs/kernel-reference.md.
+│   ├── cublas_ext.cu/.cuh, cudnn_ext.cu/.cuh   Vendor-library wrapper kernels; not wired into a trainer.
 │   ├── fused_classifier.cuh  Cross-entropy + softmax + dlogits (verbatim plain CUDA).
 │   ├── adamw.cuh             AdamW step (verbatim plain CUDA).
 │   ├── global_norm.cuh       Grad-clip norm (verbatim plain CUDA).
@@ -683,8 +735,11 @@ llm.kittens/
 │   ├── outlier_detector.h, logger.h, utils.h    (all verbatim from llm.c)
 │   └── tk/                   ThunderKittens-namespace files.
 │       ├── tk_common.cuh                  Bridge: bf16 alias, TK_ALIGN, smem helper, BF16 static_assert.
-│       ├── gemm_h100.cuh                  TK bf16 GEMM in header form; opt-in bias+GELU epilogue compile-wired.
-│       ├── attention_h100.cuh             TK MHA fwd (`T % 192 == 0`) + bwd (`T % 256 == 0`) kernels
+│       ├── gemm_h100.cuh                  SM90 TK bf16 GEMM in header form; opt-in bias+GELU epilogue compile-wired.
+│       ├── gemm_sm120.cuh                 SM120 TK bf16 GEMM (warp-scope MMA, cp.async); used when SM120_USE_CUBLASLT_GEMM=0.
+│       ├── attention_h100.cuh             SM90 TK MHA fwd (`T % 192 == 0`) + bwd (`T % 256 == 0`) kernels
+│       ├── attention_sm120.cuh            SM120 TK warp-scope MHA fwd/bwd incl. packed-QKV launchers.
+│       ├── *_sm120.cuh, tk20_ext.cuh      Other SM120 TK kernels (NeuralFn coverage); not wired into a trainer.
 │       ├── attention_gqa_h100.cuh         TK GQA fwd + supported bwd [M6 partial; tile-load RoPE compile; runtime pending]
 │       ├── layernorm_tk.cuh               TK LayerNorm forward + fused-residual wrappers (✓)
 │       ├── rmsnorm_tk.cuh                 TK RMSNorm forward + fused-residual wrapper (✓ compile-ready)
@@ -699,6 +754,10 @@ llm.kittens/
 │   │   ├── test_rope.cu            RoPE smoke harness (✓ compile; runtime pending).
 │   │   ├── test_rmsnorm.cu         RMSNorm smoke harness (✓ compile; runtime pending).
 │   │   ├── test_swiglu.cu          SwiGLU smoke harness (✓ compile; runtime pending).
+│   │   ├── test_sd_swiglu.cu       SD-SwiGLU fwd/bwd + scalar-gradient parity probe (`make test_sd_swiglu`).
+│   │   ├── test_mhc.cu             MHC residual fwd/bwd smoke (`make test_mhc`).
+│   │   ├── bench_prelu.cu          PReLU forward throughput bench (`make bench_prelu DEVICE_ARCH=SM120`).
+│   │   ├── bench_sm120_*.cu        SM120 per-kernel benches: matmul, cuBLASLt epilogue algos, attention, layernorm, runtime.
 │   │   └── test_attention_gqa.cu   GQA + RoPE smoke harness (✓ compile; runtime pending).
 │   ├── data/                 Mirror of llm.c/dev/data/. Tokenizers + dataset prep.
 │   ├── test_dataloader.cpp        Host-only C++ train/eval loader format smoke.
@@ -740,8 +799,12 @@ llm.kittens/
 
 ## How a forward step flows (target state, M2+M3)
 
-This is the dependency shape of the intended forward+backward pass. Boxes are
-kernel calls; the ones currently in the tree are bold.
+This is the dependency shape of the intended forward+backward pass on `SM90`.
+Boxes are kernel calls; the ones currently in the tree are bold. The same call
+graph runs on every target with different stacks behind each box — see
+[gpu-targets.md](gpu-targets.md). The MLP activation box is `gelu_forward` for
+the default `-af gelu`; other modes are described in
+[activations.md](activations.md).
 
 ```mermaid
 flowchart LR
@@ -806,6 +869,7 @@ The training source must stay grokable. llm.c is famous because its
 templates leaked into `train_gpt2.cu`, that property would die. So we draw a
 line: TK lives behind a C-style wall.
 
+
 ================================================================================
 ## 4. docs/build-and-run.md
 ================================================================================
@@ -820,15 +884,20 @@ TK-supported GQA shapes rotate Q/K inside the tile-load path, while fallback
 shapes use fused materialization/unpermute. Runtime H100 parity is still pending — see
 [`../goal.md`](../goal.md).
 
+`DEVICE_ARCH=SM100`, `SM103`, and `SM120` are build-supported for Blackwell
+with ThunderKittens 2.0. Hopper-only TK model kernels currently fall back to
+plain CUDA correctness kernels on those targets; optimized B200/GB200 kernels
+remain separate porting work.
+
 ## Toolchain
 
 | Requirement | Why |
 |---|---|
-| CUDA Toolkit ≥ 12.4 | nvcc with `-std=c++20` and `sm_90a`; RTX 5090 device probes use `sm_120a` |
+| CUDA Toolkit ≥ 12.4 | nvcc with `-std=c++20`; `sm_90a`, `sm_100a`, `sm_103a`, and `sm_120a` build targets |
 | GCC ≥ 11 (or Clang ≥ 14) | host compiler for c++20 |
 | ThunderKittens checkout | header-only; expected at `../ThunderKittens` by default |
-| H100 (sm_90a) | primary runtime target for goal evidence |
-| RTX 5090 (sm_120) | generic device-test target only: CUDA runtime probe plus plain CUDA SwiGLU smoke |
+| H100 (sm_90a) | primary optimized runtime target for goal evidence |
+| Blackwell (sm_100a / sm_103a / sm_120a) | compile-supported; Hopper-only model kernels use CUDA correctness fallbacks pending optimized Blackwell kernels |
 | NCCL ≥ 2.x + libnccl-dev | optional, multi-GPU |
 | OpenMPI | optional, multi-node MPI init |
 | Python ≥ 3.10 | only for `dev/data/*.py` preprocessing scripts |
@@ -857,6 +926,8 @@ make test_layernorm   # GPT LayerNorm fwd/fused/bwd smoke harness against CPU re
 make test_rope        # M6 RoPE fwd/bwd smoke harness against CPU reference
 make test_rmsnorm     # M6 RMSNorm fwd/fused/bwd smoke harness against CPU reference
 make test_swiglu      # M6 SwiGLU fwd/bwd smoke harness against CPU reference
+make test_sd_swiglu   # SD-SwiGLU fwd/bwd + scalar-gradient parity probe (-af sd-swiglu kernels)
+make test_mhc         # Manifold-Constrained Hyper-Connection residual fwd/bwd smoke
 make test_attention_gqa # M6 GQA + RoPE smoke harness against CPU reference
 make train_gpt2cu     # GPT-2/GPT-3 trainer compile path
 make gpt2_validate    # M2 forward-only GPT-2 loss gate against debug_state
@@ -865,6 +936,10 @@ make train_llama3cu   # M6 Llama trainer/checkpoint-resume; TK GQA fwd/supported
 
 # Separate optional target:
 make profile_gpt2cu   # M8 profiling binary compile path
+
+# SM120 benches (build with DEVICE_ARCH=SM120):
+make bench_sm120_matmul bench_sm120_cublaslt_epilogue_algos \
+     bench_sm120_attention bench_sm120_layernorm bench_sm120_runtime bench_prelu
 
 make clean            # removes binaries and build/*.o
 ```
@@ -893,7 +968,14 @@ The Makefile picks these defaults; override on the command line if needed.
 |---|---|---|
 | `TK_ROOT=` | `$(abspath ../ThunderKittens)` | ThunderKittens checkout |
 | `FORCE_NVCC_O=` | `3` | nvcc optimisation level |
-| `DEVICE_ARCH=SM90` | `SM90` | CUDA/TK architecture; `SM120` is available for generic RTX 5090 device probes |
+| `DEVICE_ARCH=SM90` | `SM90` | CUDA/TK architecture; supported values are `SM90`, `SM100`, `SM103`, and `SM120`. Decides the kernel mix — see [gpu-targets.md](gpu-targets.md) |
+| `SM120_USE_CUBLASLT_GEMM=` | `1` | SM120 only. `1` routes GEMM through cuBLASLt/cuBLAS and links `-lcublasLt -lcublas`; `0` uses the TK SM120 GEMM |
+| `SM120_FAST_TRAINER=` | `1` | SM120 only. Tuned launch geometry (`LLMK_SM120_DPREP_WARPS=3`, `LLMK_SM120_MEMORY_BLOCK_SIZE=1024`, `LLMK_SM120_LAYERNORM_BWD_BLOCKS_PER_SM=1`) |
+| `SM120_USE_LIBTORCH_DRESIDUAL_ZERO=` | `$(SM120_FAST_TRAINER)` | SM120 only. Zero the residual-gradient buffer through LibTorch C++; links LibTorch |
+| `SM120_USE_LIBTORCH_GRAD_ZERO=` | `$(SM120_USE_LIBTORCH_MEMORY)` (`0`) | SM120 only. Zero the parameter gradients through LibTorch C++ |
+| `SM120_USE_CUDA_KERNEL_GRAD_ZERO=` | `0` | SM120 only. Zero the parameter gradients with the CUDA kernel in `llmc/memory.cuh` |
+| `PYTHON_BIN=` | `python3` | Python whose `torch` install supplies LibTorch include and library paths for the SM120 LibTorch route |
+| `EXTRA_NVCC_FLAGS=` | empty | Extra `nvcc` flags, e.g. `-DLLMK_SM120_CACHE_CUBLASLT_PLANS` |
 | `NO_OMP=1` | unset | Disable OpenMP host parallelism |
 | `NO_MULTI_GPU=1` | unset | Disable NCCL even if installed |
 | `NCCL_DIR=` | unset | Enable NCCL from a custom prefix containing `include/nccl.h` and `lib*/libnccl.so` |
@@ -907,12 +989,35 @@ The Makefile hard-codes:
 - `--use_fast_math -std=c++20`
 - `--expt-extended-lambda --expt-relaxed-constexpr`
 - default `DEVICE_ARCH=SM90`: `-DKITTENS_SM90 -gencode arch=compute_90a,code=sm_90a`
+- opt-in `DEVICE_ARCH=SM100`: `-DKITTENS_SM100 -gencode arch=compute_100a,code=sm_100a`
+- opt-in `DEVICE_ARCH=SM103`: `-DKITTENS_SM103 -gencode arch=compute_103a,code=sm_103a`
 - opt-in `DEVICE_ARCH=SM120`: `-DKITTENS_SM120 -gencode arch=compute_120a,code=sm_120a`
 - `-DENABLE_BF16`
 - `-I$(TK_ROOT)/include -I$(TK_ROOT)/prototype`
 
 `PRECISION=FP16` and `PRECISION=FP32` are not supported in v1. The compile
 errors out fast — see [precision.md](precision.md).
+
+### SM120 build prerequisites
+
+A default `DEVICE_ARCH=SM120` build links more than CUDA and ThunderKittens:
+
+- **cuBLAS and cuBLASLt** (`SM120_USE_CUBLASLT_GEMM=1`).
+- **LibTorch**, through an importable PyTorch in `PYTHON_BIN`
+  (`SM120_USE_LIBTORCH_DRESIDUAL_ZERO=1`). The Makefile prints
+  `→ SM120 LibTorch memory route enabled`, compiles
+  `llmc/libtorch_memory.cpp` to `build/libtorch_memory.o`, and adds an rpath
+  to the Torch libraries.
+
+To build SM120 with CUDA + ThunderKittens only:
+
+```bash
+make train_gpt2cu DEVICE_ARCH=SM120 \
+    SM120_USE_CUBLASLT_GEMM=0 SM120_FAST_TRAINER=0
+```
+
+`train_llama3cu` on SM120 must be built with `SM120_USE_CUBLASLT_GEMM=0`; see
+[gpu-targets.md](gpu-targets.md#llama-3-trainer-train_llama3cu).
 
 ## GPU sniff
 
@@ -929,16 +1034,26 @@ a Hopper deployment. Set `CI=true` to suppress the sniff.
 
 This build-time warning is intentionally weaker than the goal harness. The
 target-host `scripts/validate_goal_h100.sh preflight` and `cuda-runtime` probes
-target H100 / sm90-class GPUs by default. For RTX 5090 device-only checks, run:
+target H100 / sm90-class GPUs by default. For Blackwell compile checks, run:
+
+```bash
+scripts/validate_goal_h100.sh blackwell-compile
+```
+
+For datacenter Blackwell runtime probes, run:
+
+```bash
+scripts/validate_goal_h100.sh blackwell-device
+```
+
+For RTX 5090 device checks, run:
 
 ```bash
 scripts/validate_goal_h100.sh rtx5090-device
 ```
 
-That phase forces `DEVICE_TEST_TARGET=rtx5090`, `DEVICE_ARCH=SM120`, and skips
-NCCL/MPI by default. It covers only the generic CUDA runtime/device-allocation
-probe and the plain CUDA SwiGLU smoke; TK model-kernel and `goal.md` completion
-evidence remains H100-only.
+The Blackwell/RTX probe phases skip NCCL/MPI by default. They do not replace
+the unchecked H100 performance/parity evidence in `goal.md`.
 
 ## Smoke test
 
@@ -975,11 +1090,9 @@ Device: NVIDIA H100 80GB HBM3 (sm_90)
 ──── 6/6 passed ────
 ```
 
-Run on a non-H100 GPU prints a warning and continues (TK kernels will fail at
-runtime — the TK smoke tests are only meaningful on an H100). On RTX 5090,
-use `scripts/validate_goal_h100.sh rtx5090-device` for the supported generic
-device checks; treat TK target compiles as the only useful signal until the
-Blackwell TK kernels are ported.
+Run on a non-H100 GPU prints a warning and continues. Blackwell builds use CUDA
+fallbacks for the Hopper-only model kernels, so they are functional correctness
+checks rather than performance evidence for the optimized TK path.
 
 `test_attention` checks GPT-style packed Q/K/V attention against an independent
 CPU reference. It covers direct TK forward with fallback backward (`T=192`) and
@@ -1045,7 +1158,7 @@ scripts/validate_goal_h100.sh
 The default `goal-core` phases check H100/CUDA/NCCL/MPI prerequisites, build
 the compile targets, syntax-check launch/data shell scripts and Python
 data/converter/profile helpers, run source-level CUDA/NCCL/ZeRO,
-GQA/RoPE, BF16/H100/TK build, GELU-epilogue source, profile-gate source, Llama conversion source, rank-0 training-log evidence, launch-script, and runtime-marker contract guards, run
+GQA/RoPE, BF16/Hopper+Blackwell/TK build, GELU-epilogue source, profile-gate source, Llama conversion source, rank-0 training-log evidence, launch-script, and runtime-marker contract guards, run
 a tiny CUDA runtime/device-allocation probe, validate any prepared GPT-2/Llama training and HellaSwag `.bin`
 artifacts found in the known data directories, run the host-only C++
 DataLoader/EvalLoader smoke, run the CPU-only GQA/RoPE reference check, validate
@@ -1079,7 +1192,7 @@ ZeRO layout.
 Use `scripts/validate_goal_h100.sh source-guards` to check brittle source-level
 NCCL contracts such as scalar all-reduce element counts, plus the ZeRO-3
 parameter-shard runtime contract, launch-script step contracts, runtime success-marker
-contracts, GQA/RoPE source-routing invariants, BF16/H100/TK build-contract
+contracts, GQA/RoPE source-routing invariants, BF16/Hopper+Blackwell/TK build-contract
 invariants, GELU-epilogue source contracts, profile-gate source contracts,
 Llama conversion source contracts, rank-0 training-log evidence contracts,
 compile-target coverage, and
@@ -1090,9 +1203,11 @@ Set `NCCL_DIR`, `NCCL_INCLUDE_PATH`, or `NCCL_LIB_PATH` before running the
 harness when the target cluster provides NCCL through a module or custom
 prefix. The preflight phase first requires an H100/sm90-class GPU by default,
 then checks the same NCCL paths the Makefile uses. With
-`DEVICE_TEST_TARGET=rtx5090`, preflight instead accepts RTX 5090/sm_120-class
-devices and skips NCCL/MPI by default. The `cuda-runtime` phase independently
-checks the same target contract inside the compiled runtime probe.
+`DEVICE_TEST_TARGET=blackwell`, preflight instead accepts B200/GB200 or
+sm_100/sm_103-class datacenter Blackwell devices and skips NCCL/MPI by default.
+With `DEVICE_TEST_TARGET=rtx5090`, it accepts RTX 5090/sm_120-class devices and
+also skips NCCL/MPI by default. The `cuda-runtime` phase independently checks
+the same target contract inside the compiled runtime probe.
 `ALLOW_NON_H100=1` bypasses only the GPU class gate for dry compile/debug runs;
 it is not valid goal-completion evidence, and `goal-complete` refuses to run
 while it is set.
@@ -1184,6 +1299,7 @@ the `data-artifacts` phase to scan every training token instead of sampling.
 `DataLoader` and `EvalLoader` code paths against synthetic GPT-2 uint16 and
 Llama-3 uint32 train/eval files.
 
+
 ================================================================================
 ## 5. docs/cli-reference.md
 ================================================================================
@@ -1232,7 +1348,7 @@ GPT-3 descriptor variants (`gpt3:c384` … `gpt3:c12288`).
 | `-k <name>` | `cosine` | LR schedule name (`cosine`, `linear`). |
 | `-sl <float>` | `0.0` (off) | Skip optimizer step if loss z-score exceeds this. |
 | `-sg <float>` | `0.0` (off) | Skip optimizer step if gradient-norm z-score exceeds this. |
-| `-w <0\|1>` | `1` | Keep FP32 master weights. |
+| `-w <0\|1>` | `1` (`0` on SM120) | Keep FP32 master weights. SM120 defaults this off after RTX 5090 TinyStories timing showed the master-copy optimizer path dominating the 3-step smoke. |
 
 ### Evaluation and sampling
 
@@ -1258,7 +1374,9 @@ GPT-3 descriptor variants (`gpt3:c384` … `gpt3:c12288`).
 | Flag | Default | Purpose |
 |---|---|---|
 | `-f <0\|1>` | `1` | TF32 override. |
-| `-ge <0\|1\|2>` | per-GPU default | GELU fusion: `0` plain CUDA GELU, `1` opt-in TK MLP-up bias+GELU epilogue, `2` reserved. The dry run defaults `-1` to `0`; H100 numerical validation is still pending — see [`kernel-reference.md`](kernel-reference.md). |
+| `-ge <0\|1\|2>` | backend default | GELU fusion: `0` plain CUDA GELU, `1` fused MLP-up bias+GELU epilogue, `2` reserved. SM120 builds default to `1`; non-SM120 builds default to `0`. Applies only while the active activation is `gelu`; has no effect on `SM100` / `SM103`. |
+| `-af <name>` | `gelu` | MLP activation: `gelu`, `relu`, `silu`, `relu2`, `prelu`, `sd-prelu`, `sd-swiglu`, `swiglu`, `geglu`, `ensemble`, `moa`. Case-insensitive. Changes the parameter layout for the gated and parametric modes. See [`activations.md`](activations.md). |
+| `-ak <int>` | `50` | Mixture-of-Activations probe interval in steps. Used only with `-af moa`; values below `1` are treated as `1`. |
 | `-r <0\|1\|2>` | `1` | Recompute during backward: `0` none, `1` GELU, `2` GELU+LN. |
 | `-a <0\|1>` | `0` | Overfit a single batch (debug only). |
 | `-lg <int>` | `-1` | Log GPU memory/util every `N` steps. `-1` disables. |
@@ -1279,7 +1397,24 @@ GPT-3 descriptor variants (`gpt3:c384` … `gpt3:c12288`).
 
 `-x 0` is a host-only dry run: parses the descriptor or `.bin` header, fills
 the parameter metadata, and runs the host-only ZeRO layout validator. CUDA is
-not initialized. The harness uses this in `gpt-dry`.
+not initialized. The harness uses this in `gpt-dry`. The dry run sizes the
+model for the chosen `-af` and prints
+`GPT dry run: activation=<name> sd_swiglu_abi=<n>`.
+
+### Startup table rows that identify the kernel mix
+
+The trainer prints these rows before training; together with the build
+command they identify the kernel mix described in
+[`gpu-targets.md`](gpu-targets.md).
+
+| Row | Values |
+|---|---|
+| `use_master_weights` | `enabled` / `disabled` |
+| `gelu_fusion` | `0` / `1` |
+| `activation` | the `-af` mode; `MoA probe interval` follows when it is `moa` |
+| `grad_zero_backend` | `CUDA runtime`, `CUDA kernel`, `Torch C++` |
+| `dresidual_zero_backend` | `CUDA runtime`, `CUDA kernel`, `Torch C++` |
+| `grad_scale_backend` | `host scalar`, `device AdamW scalar`, `precomputed device AdamW scalar` |
 
 ### Logging output
 
@@ -1316,6 +1451,38 @@ The Llama dry run is `-x 0` (host-only descriptor parse + ZeRO layout
 validation), used by `scripts/validate_goal_h100.sh llama-dry`. The same path
 also accepts `LLAMA_DRY_CHECKPOINT=...` for a header/payload check on a
 converted gated HF checkpoint.
+
+## `train-sm120.sh`
+
+TinyStories GPT-2 `d12` launch wrapper for an SM120 build of `train_gpt2cu`
+([`../train-sm120.sh`](../train-sm120.sh)). It exports
+`CUDA_DEVICE_MAX_CONNECTIONS=1` unless already set and runs with
+`-b 64 -t 1024 -d 524288 -r 0 -z 1 -c 0.1 -l 0.0006 -q 0.0 -u 60 -n 200 -x 20000`,
+writing to `log124M/5090_S`.
+
+| Option | Default | Purpose |
+|---|---|---|
+| `--activation <name>` | `gelu` | Forwarded as `-af`. Lower-cased and validated against the eleven modes. |
+| `--moa-interval <N>` | `50` | Forwarded as `-ak` when `--activation moa`. |
+
+Any other argument is rejected.
+
+## `sample_gpt2.py`
+
+PyTorch sampler for GPT-2 `.bin` checkpoints written by `train_gpt2cu`
+([`../sample_gpt2.py`](../sample_gpt2.py)). Reads header magic `20240326`,
+version `3` (FP32) or `5` (BF16), builds `train_gpt2.GPT`, and samples with
+`tiktoken`. It loads the standard pointwise layout only — checkpoints from the
+gated or parametric `-af` modes carry extra tensors it does not read.
+
+| Option | Default | Purpose |
+|---|---|---|
+| `--checkpoint <path>` | `log124M/dict_S/model_00001000.bin` | Model `.bin` to load |
+| `--prompt <text>` | `The military operation` | Prompt |
+| `--max_tokens <int>` | `64` | New tokens to generate |
+| `--temperature <float>` | `1.0` | Sampling temperature |
+| `--top_k <int\|None>` | `None` | Top-k cutoff |
+| `--device <cpu\|cuda\|auto>` | `auto` | Device |
 
 ## Helper scripts
 
@@ -1450,7 +1617,7 @@ arguments and exits non-zero on a contract break:
 
 | Script | Contract |
 |---|---|
-| `validate_build_contracts.py` | Makefile/BF16/H100/TK build invariants |
+| `validate_build_contracts.py` | Makefile/BF16/Hopper+Blackwell/TK build invariants |
 | `validate_epilogue_source.py` | TK GEMM bias+GELU epilogue + `-ge 1` plumbing |
 | `validate_gqa_source.py` | GQA/RoPE tile-load routing and head mapping |
 | `validate_runtime_markers.py` | Runtime success-marker contracts |
@@ -1463,6 +1630,7 @@ arguments and exits non-zero on a contract break:
 | `validate_goal_harness_coverage.py` | `goal.md` ↔ harness coverage |
 
 Each is documented inline at the top of the file.
+
 
 ================================================================================
 ## 6. docs/validation-harness.md
@@ -1553,7 +1721,7 @@ output cannot pass the gate.
 
 | Phase | What it does | Success marker(s) |
 |---|---|---|
-| `preflight` | Checks H100/sm90-class GPU (or `rtx5090` target), CUDA toolkit, NCCL, MPI. | `Preflight OK` |
+| `preflight` | Checks H100/sm90-class GPU, datacenter Blackwell, or `rtx5090` target, CUDA toolkit, NCCL, MPI. | `Preflight OK` |
 | `compile` | Builds every compile-ready target: `test_*`, `train_*cu`, `gpt2_validate`, `profile_gpt2cu`, `cuda_runtime_check`, `test_dataloader`. | nvcc/c++ exit 0 |
 | `script-syntax` | `bash -n` of every launch and data script. | per-script clean exit |
 | `python-syntax` | `python3 -m py_compile` of every helper. | per-module clean exit |
@@ -1565,8 +1733,9 @@ output cannot pass the gate.
 | `log-tools` | Synthetic `main.log` through `validate_training_log.py` and `compare_training_logs.py`. | `log tools OK` |
 | `goal-replay-smoke` | Synthetic captured-evidence replay covering negative prereq cases. | `goal replay smoke OK` |
 | `llama-converter-smoke` | Tiny `LLaMA` model → `write_model` → header/payload check → `train_llama3cu -x 0 -z 2`. | `Llama converter smoke OK` |
-| `cuda-runtime` | Driver/runtime/device-allocation probe. Re-asserts target contract (H100 or rtx5090). | `CUDA runtime check passed.` |
-| `device-tests`, `device-compile`, `rtx5090-device` | RTX 5090 / SM120 generic CUDA probes (CUDA runtime + plain CUDA SwiGLU smoke). Not goal-completion evidence. | `CUDA device target: rtx5090`, `test_swiglu smoke OK` |
+| `cuda-runtime` | Driver/runtime/device-allocation probe. Re-asserts target contract (H100, Blackwell, or rtx5090). | `CUDA runtime check passed.` |
+| `blackwell-compile` | Builds model and smoke targets for `DEVICE_ARCH=SM100`, `SM103`, or `SM120` with NCCL/MPI disabled by default. | nvcc exit 0 |
+| `device-tests`, `device-compile`, `blackwell-device`, `rtx5090-device` | Blackwell/RTX generic CUDA probes (CUDA runtime + plain CUDA SwiGLU smoke). Not goal-completion evidence. | `CUDA device target: blackwell` or `rtx5090`, `test_swiglu smoke OK` |
 | `starter-pack` | `validate_gpt2_starter_pack.py --self-test` plus real artifact check; then a GPT-2 ZeRO-1 dry run. | starter-pack metadata OK marker |
 | `smoke` | Runs `test_matmul`, `test_attention`, `test_layernorm`, `test_rope`, `test_rmsnorm`, `test_swiglu`, `test_attention_gqa`. | `<binary> smoke OK` from each |
 | `gpt2` | `gpt2_validate` then `test_gpt2cu`. | `gpt2_validate OK`, `test_gpt2cu OK` |
@@ -1669,8 +1838,8 @@ REQUIRE_NCU=0               require ncu in preflight.
 NCCL_DIR=/path              custom NCCL prefix.
 NCCL_INCLUDE_PATH / NCCL_LIB_PATH
                             override NCCL header / library paths.
-DEVICE_TEST_TARGET=h100     target for preflight/cuda-runtime: h100 or rtx5090.
-DEVICE_ARCH=SM90            Makefile target arch; rtx5090-device forces SM120.
+DEVICE_TEST_TARGET=h100     target for preflight/cuda-runtime: h100, blackwell, or rtx5090.
+DEVICE_ARCH=SM90            Makefile target arch: SM90, SM100, SM103, or SM120.
 ALLOW_NON_H100=0            dry-debug override; goal-complete refuses to run while set.
 PROFILE_MIN_TENSOR_UTIL=70  minimum tensor-core utilization for profile gate.
 PROFILE_GELU_FUSIONS="0 1"  GELU-fusion modes to profile.
@@ -1724,8 +1893,368 @@ scripts/validate_goal_h100.sh goal-complete-prereqs
 The threshold values above are illustrative — substitute the published
 numbers you are validating against.
 
+
 ================================================================================
-## 7. docs/kernel-reference.md
+## 7. docs/gpu-targets.md
+================================================================================
+
+# GPU targets and kernel mix
+
+Exactly which implementation runs for every operator, per GPU build target.
+"Kernel mix" means the combination of kernel stacks a binary ends up with:
+
+- **TK** — ThunderKittens tile kernels in [`llmc/tk/`](../llmc/tk/)
+- **cuBLASLt** — `cublasLtMatmul` with epilogues
+- **cuBLAS** — `cublasGemmEx`
+- **CUDA** — hand-written `__global__` kernels in [`llmc/*.cuh`](../llmc/)
+- **CUDA runtime** — `cudaMemsetAsync` / `cudaMemcpyAsync`
+- **LibTorch** — Torch C++ tensor ops over trainer-owned memory
+  ([`llmc/libtorch_memory.cpp`](../llmc/libtorch_memory.cpp))
+
+The mix is decided at **compile time** by `DEVICE_ARCH` and a small set of
+Makefile variables. Nothing is selected by probing the GPU at runtime; a few
+paths additionally gate on tensor shape at runtime (noted per row).
+
+Related pages: [kernel-reference.md](kernel-reference.md) for signatures and
+shape constraints, [build-and-run.md](build-and-run.md) for the toolchain,
+[sm120-rtx5090-baseline.md](sm120-rtx5090-baseline.md) for recorded RTX 5090
+timings, [activations.md](activations.md) for the `-af` activation modes.
+
+## Targets
+
+`DEVICE_ARCH` is a `make` variable ([`Makefile`](../Makefile)). It sets one
+ThunderKittens architecture macro and one `-gencode` pair.
+
+| `DEVICE_ARCH` | Macro | `-gencode` | Hardware | Role |
+|---|---|---|---|---|
+| `SM90` (default) | `KITTENS_SM90` | `compute_90a` / `sm_90a` | H100 | Optimized TK target (WGMMA + TMA) |
+| `SM100` | `KITTENS_SM100` | `compute_100a` / `sm_100a` | Datacenter Blackwell (B200/GB200 class) | Correctness build |
+| `SM103` | `KITTENS_SM103` | `compute_103a` / `sm_103a` | Datacenter Blackwell (B200/GB200 class) | Correctness build |
+| `SM120` | `KITTENS_SM120` | `compute_120a` / `sm_120a` | RTX 50-series (tuned on RTX 5090) | Optimized mixed-stack target |
+
+[`llmc/tk/tk_common.cuh`](../llmc/tk/tk_common.cuh) fails the build with
+`#error` if none of the four macros is defined. Every target is BF16-only
+(`-DENABLE_BF16`), C++20, and includes `$(TK_ROOT)/include` and
+`$(TK_ROOT)/prototype`.
+
+`SM120` has two GEMM variants, selected by `SM120_USE_CUBLASLT_GEMM`:
+
+| Variant | Build | GEMM stack |
+|---|---|---|
+| SM120 default | `make train_gpt2cu DEVICE_ARCH=SM120` | cuBLASLt + cuBLAS |
+| SM120 pure-TK | `make train_gpt2cu DEVICE_ARCH=SM120 SM120_USE_CUBLASLT_GEMM=0` | TK (`gemm_sm120.cuh`) |
+
+## Dispatch at a glance
+
+```mermaid
+flowchart TD
+    A["make DEVICE_ARCH=..."] --> B{DEVICE_ARCH}
+    B -->|SM90| H[KITTENS_SM90]
+    B -->|"SM100 / SM103"| D["KITTENS_SM100 / KITTENS_SM103"]
+    B -->|SM120| R[KITTENS_SM120]
+
+    H --> H1["GEMM: TK WGMMA gemm_h100"]
+    H --> H2["Attention: TK attention_h100"]
+    H --> H3["LayerNorm fwd: TK layernorm_tk"]
+    H --> H4["RoPE + GQA: TK rope_tk, attention_gqa_h100"]
+
+    D --> D1["GEMM: CUDA correctness kernels"]
+    D --> D2["Attention: CUDA recompute kernels"]
+    D --> D3["LayerNorm, RoPE, GQA: CUDA"]
+
+    R --> RG{SM120_USE_CUBLASLT_GEMM}
+    RG -->|"1 (default)"| R1["GEMM: cuBLASLt epilogues + cuBLAS GemmEx"]
+    RG -->|"0"| R2["GEMM: TK gemm_sm120 warp-scope MMA"]
+    R --> R3["Attention: TK attention_sm120 packed QKV"]
+    R --> R4["LayerNorm: CUDA"]
+    R --> R5["Residual-gradient zero: LibTorch C++"]
+
+    H --> X["Everything else: CUDA, same source on every target"]
+    D --> X
+    R --> X
+```
+
+## GPT-2 / GPT-3 trainer (`train_gpt2cu`)
+
+Rows follow the order operators fire in one training step
+(`gpt2_forward` → `gpt2_backward_and_reduce` → `gpt2_update` in
+[`train_gpt2.cu`](../train_gpt2.cu)).
+
+### Kernel mix matrix
+
+| Operator | SM90 (H100) | SM100 / SM103 | SM120 default | SM120 pure-TK |
+|---|---|---|---|---|
+| Token + position embedding fwd/bwd | CUDA | CUDA | CUDA | CUDA |
+| LayerNorm forward | **TK** `layernorm_tk` | CUDA | CUDA | CUDA |
+| Fused residual + LayerNorm forward | **TK** `layernorm_tk` | CUDA | CUDA | CUDA |
+| QKV / attn-proj / MLP-down / LM-head matmul forward | **TK** `gemm_h100` + CUDA `add_bias` | CUDA `matmul_forward_cuda_kernel` | **cuBLASLt** (`BIAS` epilogue) | **TK** `gemm_sm120` (bias fused in kernel) |
+| MLP up-projection + GELU | **TK** GEMM + CUDA bias + CUDA GELU; `-ge 1` uses the TK bias+GELU epilogue | CUDA matmul + CUDA GELU | **cuBLASLt** `GELU_AUX_BIAS` epilogue | **TK** `*_nt_bias_gelu` epilogue |
+| Attention forward | CUDA permute → **TK** `attention_h100` → CUDA unpermute | CUDA `attention_forward_cuda_kernel` | **TK** `attention_sm120` packed-QKV | **TK** `attention_sm120` packed-QKV |
+| Cross-entropy + softmax + dlogits | CUDA (256-thread block) | CUDA (256-thread block) | CUDA two-pass (1024-thread block) | CUDA two-pass (1024-thread block) |
+| Gradient zero (once per step) | CUDA runtime | CUDA runtime | CUDA runtime | CUDA runtime |
+| Residual-gradient zero (every micro-step) | CUDA runtime | CUDA runtime | **LibTorch** `zero_()` | **LibTorch** `zero_()` |
+| Matmul backward, dInput | **TK** `A*B` | CUDA `matmul_backward_dinp_kernel` | **cuBLASLt**; `DGELU` epilogue on MLP-down; **cuBLAS** for `OC >= 8192` | **TK** `A*B`; dGELU fused on MLP-down |
+| Matmul backward, dWeight | **TK** `A^T*B` | CUDA `matmul_backward_dweight_kernel` | **cuBLAS** `cublasGemmEx` (cuBLASLt for other shapes) | **TK** `A^T*B`, 8-way split-K + CUDA reduce |
+| Matmul backward, dBias | CUDA | CUDA | CUDA (512-thread block) | CUDA (512-thread block) |
+| GELU backward | CUDA | CUDA | inside the cuBLASLt `DGELU` epilogue | inside the TK dGELU GEMM |
+| Attention backward | **TK** `attention_h100` (CUDA glue) | CUDA recompute kernels | CUDA prep kernel → **TK** packed-QKV backward | CUDA prep kernel → **TK** packed-QKV backward |
+| LayerNorm backward | CUDA (`kittens::warp::sum` reductions) | CUDA | CUDA | CUDA |
+| Gradient norm | CUDA | CUDA | CUDA | CUDA |
+| AdamW | CUDA, FP32 master weights on | CUDA, FP32 master weights on | CUDA, FP32 master weights off | CUDA, FP32 master weights off |
+| Multi-GPU reduce | NCCL when built with `MULTI_GPU` | NCCL when built with `MULTI_GPU` | NCCL when built with `MULTI_GPU` | NCCL when built with `MULTI_GPU` |
+
+Non-GELU activations (`-af relu`, `silu`, `prelu`, `sd-prelu`, `swiglu`, …)
+are plain CUDA elementwise kernels on **every** target and never use a GEMM
+epilogue; see [activations.md](activations.md).
+
+### SM90 — H100
+
+Source of truth: `#if defined(KITTENS_SM90)` blocks in
+[`llmc/matmul.cuh`](../llmc/matmul.cuh), [`llmc/attention.cuh`](../llmc/attention.cuh),
+[`llmc/layernorm.cuh`](../llmc/layernorm.cuh).
+
+| Stack | Operators |
+|---|---|
+| TK | GEMM forward / dInput / dWeight ([`tk/gemm_h100.cuh`](../llmc/tk/gemm_h100.cuh)); MHA forward + backward ([`tk/attention_h100.cuh`](../llmc/tk/attention_h100.cuh)); LayerNorm forward + fused-residual forward ([`tk/layernorm_tk.cuh`](../llmc/tk/layernorm_tk.cuh)) |
+| CUDA | embedding, bias add, bias gradient, GELU, QKV permute/unpermute, LayerNorm backward, classifier, gradient norm, AdamW |
+| CUDA runtime | gradient and residual-gradient zeroing |
+| cuBLAS / cuBLASLt / LibTorch | not linked |
+
+Runtime shape gates:
+
+- **GEMM** uses TK when `B*T % 128 == 0`, `C % 64 == 0`, `OC % 128 == 0`.
+  `OC % 256 == 0` selects `matmul_default_*`; otherwise `matmul_small_n_*`
+  (the GPT-2 LM head, `OC = 50304`). Forward `assert`s the constraints.
+  Backward shapes that fail them use the slow CUDA dInput / dWeight kernels.
+- **dWeight** writes straight into the gradient tensor on the first micro-step.
+  On later micro-steps the TK product lands in `matmul_scratch` and a CUDA add
+  kernel accumulates it.
+- **Attention forward** runs TK directly when `T % 192 == 0`; other lengths are
+  padded into scratch, run through TK at the padded length, and unpadded.
+- **Attention backward** uses TK when `head_dim` is 64 or 128 and
+  `T % 256 == 0`; other shapes use the CUDA recompute kernels
+  (`attention_backward_dq_kernel`, `attention_backward_dk_dv_kernel`).
+- **LayerNorm forward** uses TK for `C` in `{768, 1024, 1280, 1600, 2048, 4096}`;
+  other widths use the CUDA kernel.
+- **GELU fusion** is off unless `-ge 1` is passed. Backward dGELU is never
+  fused on SM90.
+
+### SM100 / SM103 — datacenter Blackwell
+
+Neither `KITTENS_SM100` nor `KITTENS_SM103` enables a TK GEMM, attention,
+LayerNorm, RoPE, or GQA wrapper, so `LLMK_USE_TK_GEMM`, `LLMK_USE_TK_MHA`,
+`LLMK_USE_TK_MHA_BWD`, `LLMK_USE_TK_LAYERNORM`, `LLMK_USE_TK_ROPE` and
+`LLMK_USE_TK_GQA` are all `0`. The two targets compile the same source and
+differ only in `-gencode`.
+
+| Stack | Operators |
+|---|---|
+| TK | none in the GPT-2 trainer (TK headers are still included for types) |
+| CUDA | everything: `matmul_forward_cuda_kernel`, `matmul_forward_gelu_cuda_kernel`, `matmul_backward_dinp_kernel`, `matmul_backward_dweight_kernel`, `attention_forward_cuda_kernel`, the attention recompute backward kernels, LayerNorm, GELU, classifier, AdamW |
+| CUDA runtime | gradient and residual-gradient zeroing |
+| cuBLAS / cuBLASLt / LibTorch | not linked |
+
+These GEMM and attention kernels are per-element correctness loops, not tuned
+kernels. `-ge 1` has no effect here: `matmul_forward_gelu_supported()` returns
+false, so the trainer always calls the matmul and GELU separately.
+
+### SM120 default — RTX 50-series, cuBLASLt GEMM
+
+Build:
+
+```bash
+make train_gpt2cu DEVICE_ARCH=SM120
+```
+
+Effective Makefile defaults: `SM120_USE_CUBLASLT_GEMM=1`,
+`SM120_FAST_TRAINER=1`, `SM120_USE_LIBTORCH_DRESIDUAL_ZERO=1`,
+`SM120_USE_LIBTORCH_GRAD_ZERO=0`, `SM120_USE_CUDA_KERNEL_GRAD_ZERO=0`.
+
+| Stack | Operators |
+|---|---|
+| cuBLASLt | all forward matmuls; dInput matmuls; LM-head dWeight |
+| cuBLAS | dWeight for the four block matmuls; LM-head dInput |
+| TK | attention forward + backward ([`tk/attention_sm120.cuh`](../llmc/tk/attention_sm120.cuh)) |
+| CUDA | embedding, LayerNorm fwd/bwd, bias gradient, attention backward prep, classifier, gradient norm, AdamW, non-GELU activations |
+| LibTorch | residual-gradient zero (`at::Tensor::zero_()` on a `from_blob` view) |
+| CUDA runtime | gradient zero (`cudaMemsetAsync`) |
+
+Linked libraries: `-lcublasLt -lcublas`, plus
+`-ltorch -ltorch_cpu -ltorch_cuda -lc10 -lc10_cuda` and
+`build/libtorch_memory.o`. **The build needs a Python with PyTorch
+importable** (`PYTHON_BIN`, default `python3`): the Makefile asks
+`torch.utils.cpp_extension` for include and library paths.
+
+GEMM routing in [`llmc/matmul.cuh`](../llmc/matmul.cuh), for GPT-2 `d12`
+(`C = 768`, padded vocab `50304`):
+
+| Matmul | `C → OC` | Forward | dInput | dWeight |
+|---|---|---|---|---|
+| QKV | `768 → 2304` | cuBLASLt `BIAS` | cuBLASLt | cuBLAS `cublasGemmEx` |
+| Attention projection | `768 → 768` | cuBLASLt `BIAS` | cuBLASLt | cuBLAS `cublasGemmEx` |
+| MLP up (`fc`) | `768 → 3072` | cuBLASLt `GELU_AUX_BIAS` | cuBLASLt | cuBLAS `cublasGemmEx` |
+| MLP down (`fcproj`) | `3072 → 768` | cuBLASLt `BIAS` | cuBLASLt `DGELU` | cuBLAS `cublasGemmEx` |
+| LM head | `768 → 50304` | cuBLASLt (no epilogue) | cuBLAS `cublasGemmEx` | cuBLASLt |
+
+The rules behind that table:
+
+- **Forward** always uses `llmk::cublaslt_sm120::matmul`. The epilogue is
+  `BIAS` when a bias is passed, `GELU_AUX_BIAS` for `matmul_forward_gelu`, and
+  `DEFAULT` otherwise.
+- **dInput** uses cuBLAS when `OC >= 8192` and dGELU is not fused; otherwise
+  cuBLASLt, with the `DGELU` epilogue when dGELU is fused.
+- **dWeight** uses cuBLAS when `OC < 8192` and `C` is `768` or `3072`;
+  otherwise cuBLASLt. The width test is literal, so GPT-2 sizes other than
+  `d12` route their block dWeight matmuls through cuBLASLt.
+- Compute type is `CUBLAS_COMPUTE_32F` over `CUDA_R_16BF` matrices. cuBLASLt
+  picks, from up to 8 heuristic results, the algorithm with the fewest waves.
+  The workspace is 128 MiB (`LLMK_SM120_CUBLASLT_WORKSPACE_MB`).
+- GELU fusion (`-ge`) defaults to `1` and applies only to `-af gelu`.
+
+Attention uses the packed-QKV fast path
+(`LLMK_GPT2_USE_SM120_PACKED_QKV_ATTENTION`): the QKV matmul writes straight
+into the saved activation slot, `attention_forward_packed_qkv` reads packed
+Q/K/V and writes `(B, T, C)`, and `attention_backward_packed_qkv` writes packed
+gradients. No permute/unpermute kernels run. Forward tiles are 32 rows,
+backward tiles 16 rows; `T` must be a multiple of 32. Head dims 64 and 128 are
+supported in both directions. `train_gpt2.cu` refuses to compile for SM120
+without TK attention (`#error`).
+
+`SM120_FAST_TRAINER=1` also defines `LLMK_SM120_DPREP_WARPS=3`,
+`LLMK_SM120_MEMORY_BLOCK_SIZE=1024`, and
+`LLMK_SM120_LAYERNORM_BWD_BLOCKS_PER_SM=1`.
+
+### SM120 pure-TK
+
+Build:
+
+```bash
+make train_gpt2cu DEVICE_ARCH=SM120 SM120_USE_CUBLASLT_GEMM=0
+```
+
+Everything outside GEMM matches the SM120 default, including the LibTorch
+residual-gradient zero (it follows `SM120_FAST_TRAINER`, not the GEMM flag).
+cuBLAS and cuBLASLt are not linked.
+
+GEMM goes through [`tk/gemm_sm120.cuh`](../llmc/tk/gemm_sm120.cuh) — warp-scope
+`mma.sync` with `cp.async` loads (no WGMMA, no TMA). Tile choice per call:
+
+| Condition (first match wins) | Forward alias family | Tile (M×N) |
+|---|---|---|
+| `N >= 8192` and `N % 128 == 0` | `matmul_huge_n_*` | 128×128 |
+| `N % 96 == 0` (`LLMK_SM120_FORWARD_N96=1`) | `matmul_n96_*` | 128×96 |
+| `M % 256 == 0` and `N % 64 == 0` | `matmul_wide_*` | 256×64 |
+| `N % 256 == 0` | `matmul_default_*` | 128×64 |
+| otherwise (`N % 128 == 0`) | `matmul_small_n_*` | 128×64 |
+
+- Bias is added inside the GEMM kernel (`*_nt_bias`, `LLMK_SM120_FUSE_BIAS=1`).
+- MLP up-projection uses `*_nt_bias_gelu` (`LLMK_SM120_FUSE_GELU=1`, `-ge 1`).
+- dInput uses the same families without the 96-wide tile
+  (`LLMK_SM120_BACKWARD_N96=0`); MLP-down dInput fuses dGELU
+  (`LLMK_SM120_FUSE_DGELU=1`).
+- dWeight runs as up to 8 split-K partial GEMMs on separate non-blocking
+  streams (`LLMK_SM120_DWEIGHT_SPLIT_K=8`,
+  `LLMK_SM120_DWEIGHT_SPLIT_K_STREAMS=1`), reduced by the CUDA kernel
+  `matmul_reduce_bf16_partials_kernel`.
+
+## Llama-3 trainer (`train_llama3cu`)
+
+| Operator | SM90 (H100) | SM100 / SM103 | SM120 |
+|---|---|---|---|
+| Token embedding | CUDA | CUDA | CUDA |
+| RMSNorm forward | **TK** `rmsnorm_tk` | **TK** `rmsnorm_tk` | **TK** `rmsnorm_tk` |
+| RMSNorm backward | CUDA | CUDA | CUDA |
+| Matmuls (QKV, attn-proj, gate, up, down, LM head) | **TK** `gemm_h100` | CUDA correctness kernels | see the note below |
+| RoPE | **TK** `rope_tk` | CUDA `rope_cuda_kernel` | CUDA `rope_cuda_kernel` |
+| GQA attention forward / backward | **TK** `attention_gqa_h100` for supported shapes | CUDA baseline | CUDA baseline |
+| SwiGLU | CUDA | CUDA | CUDA |
+| Classifier, gradient norm, AdamW | CUDA | CUDA | CUDA |
+
+RMSNorm is the one TK wrapper compiled on every target
+([`llmc/rmsnorm.cuh`](../llmc/rmsnorm.cuh) includes
+[`tk/rmsnorm_tk.cuh`](../llmc/tk/rmsnorm_tk.cuh) unconditionally); it covers
+`C` in `{768, 1024, 1280, 1600, 2048, 4096}` and falls back to CUDA otherwise.
+
+**SM120 note.** `train_llama3.cu` shares [`llmc/matmul.cuh`](../llmc/matmul.cuh)
+but does not call `llmk::cublaslt_sm120::init()`; only `train_gpt2.cu`, the
+matmul benches, and `test_matmul` do. With the SM120 default
+(`SM120_USE_CUBLASLT_GEMM=1`) the cuBLASLt handle is therefore never created
+for the Llama trainer. Build the Llama trainer for SM120 with
+`SM120_USE_CUBLASLT_GEMM=0` so its matmuls dispatch to the TK SM120 GEMM
+(shapes must satisfy the `gemm_sm120` tile constraints). This note comes from
+reading the source; the Llama trainer has no recorded SM120 run.
+
+## Build variables that change the mix
+
+| Make variable | Default | Defines | Effect |
+|---|---|---|---|
+| `DEVICE_ARCH` | `SM90` | `KITTENS_SM90` / `SM100` / `SM103` / `SM120` | Selects the column in the tables above |
+| `SM120_USE_CUBLASLT_GEMM` | `1` | `LLMK_SM120_USE_CUBLASLT_GEMM` | cuBLASLt/cuBLAS GEMM instead of TK GEMM; links `-lcublasLt -lcublas` |
+| `SM120_FAST_TRAINER` | `1` | `LLMK_SM120_DPREP_WARPS=3`, `LLMK_SM120_MEMORY_BLOCK_SIZE=1024`, `LLMK_SM120_LAYERNORM_BWD_BLOCKS_PER_SM=1` | Tuned launch geometry; also the default for the LibTorch residual-gradient zero |
+| `SM120_USE_LIBTORCH_DRESIDUAL_ZERO` | `$(SM120_FAST_TRAINER)` | `LLMK_SM120_USE_LIBTORCH_DRESIDUAL_ZERO`, `LLMK_SM120_USE_LIBTORCH_MEMORY` | Residual-gradient zero through LibTorch; links LibTorch |
+| `SM120_USE_LIBTORCH_MEMORY` | `0` | — | Default for `SM120_USE_LIBTORCH_GRAD_ZERO` |
+| `SM120_USE_LIBTORCH_GRAD_ZERO` | `$(SM120_USE_LIBTORCH_MEMORY)` | `LLMK_SM120_USE_LIBTORCH_GRAD_ZERO`, `LLMK_SM120_USE_LIBTORCH_MEMORY` | Parameter-gradient zero through LibTorch |
+| `SM120_USE_CUDA_KERNEL_GRAD_ZERO` | `0` | `LLMK_SM120_USE_CUDA_KERNEL_GRAD_ZERO` | Parameter-gradient zero through the CUDA kernel `memory_zero_floatx` |
+| `PYTHON_BIN` | `python3` | — | Python used to locate LibTorch headers and libraries |
+| `EXTRA_NVCC_FLAGS` | empty | anything | Pass any `-DLLMK_*` knob below |
+
+The `SM120_*` variables are read only when `DEVICE_ARCH=SM120`.
+
+Macro-only knobs (pass with `EXTRA_NVCC_FLAGS="-D..."`):
+
+| Macro | Target | Effect |
+|---|---|---|
+| `LLMK_DISABLE_TK_GEMM` | SM90, SM120 pure-TK | Compile out TK GEMM; matmuls use the CUDA correctness kernels |
+| `LLMK_DISABLE_TK_MHA` | SM90 | Compile out TK attention; use the CUDA kernels. On SM120 this trips the trainer `#error` |
+| `LLMK_DISABLE_TK_MHA_BWD` | SM90, SM120 | Keep TK forward, use CUDA recompute backward; on SM120 this also disables the packed-QKV path |
+| `LLMK_SM120_ATOMIC_DQ` | SM120 | TK backward with a float dQ accumulator and the permuted layout; disables the packed-QKV path |
+| `LLMK_SM120_CACHE_CUBLASLT_PLANS` | SM120 default | Cache cuBLASLt descriptors, layouts and algorithm per shape instead of building them per call |
+| `LLMK_SM120_CUBLASLT_HEURISTIC_INDEX=<n>` / `LLMK_SM120_CUBLASLT_SELECT_MAX_WAVES` | SM120 default | Override the cuBLASLt algorithm choice |
+| `LLMK_SM120_USE_TK_FUSED_DGELU_DINP` | SM120 default | Route the fused-dGELU MLP-down dInput through TK instead of cuBLASLt |
+| `LLMK_SM120_USE_CUBLAS_DINP_QKV` / `_ATTPROJ` / `_FC` / `_FCPROJ` | SM120 default | Route that dInput shape through cuBLAS instead of cuBLASLt |
+| `LLMK_SM120_DISABLE_CUBLAS_BACKWARD_GEMM` | SM120 default | Send every backward GEMM through cuBLASLt |
+| `LLMK_SM120_USE_CUDA_KERNEL_DRESIDUAL_ZERO` | SM120 | Residual-gradient zero through `memory_zero_floatx` (when the LibTorch route is off) |
+| `LLMK_SM120_PRECOMPUTE_GRAD_SCALE_ADAMW` / `LLMK_SM120_DEVICE_GRAD_SCALE_ADAMW` | SM120 | Keep the gradient-clip scale on the device for AdamW |
+| `LLMK_SM120_ATTN_FWD_BLOCK`, `LLMK_SM120_ATTN_BWD_BLOCK`, `LLMK_SM120_ATTN_BLOCK` | SM120 | Attention tile rows (16, 32 or 64) |
+| `LLMK_SM120_FORCE_DEFAULT_TILE`, `LLMK_SM120_FORWARD_N96`, `LLMK_SM120_BACKWARD_N96`, `LLMK_SM120_HUGE_N_THRESHOLD`, `LLMK_SM120_FUSE_BIAS`, `LLMK_SM120_FUSE_GELU`, `LLMK_SM120_FUSE_DGELU`, `LLMK_SM120_DWEIGHT_SPLIT_K` | SM120 pure-TK | TK GEMM tile selection, fusion and split-K |
+
+## Confirming what a binary uses
+
+`make` prints the chosen architecture and optional routes:
+
+```
+NVCC arch        : sm_120a
+→ SM120 LibTorch memory route enabled
+```
+
+The trainer prints the runtime-visible choices in its startup table:
+
+| Row | Values |
+|---|---|
+| `use_master_weights` | `enabled` / `disabled` (SM120 default: `disabled`; override with `-w 1`) |
+| `gelu_fusion` | `0` / `1` (SM120 default: `1`; override with `-ge`) |
+| `activation` | the `-af` mode |
+| `grad_zero_backend` | `CUDA runtime`, `CUDA kernel`, or `Torch C++` |
+| `dresidual_zero_backend` | `CUDA runtime`, `CUDA kernel`, or `Torch C++` |
+| `grad_scale_backend` | `host scalar`, `device AdamW scalar`, or `precomputed device AdamW scalar` |
+
+The GEMM and attention stacks are not printed; they follow from the build
+command and the tables on this page. For per-kernel timing of each stack on
+SM120, build the benches: `bench_sm120_matmul`,
+`bench_sm120_cublaslt_epilogue_algos`, `bench_sm120_attention`,
+`bench_sm120_layernorm`, `bench_sm120_runtime`.
+
+## Kernels that are not part of any trainer mix
+
+[`llmc/`](../llmc/) and [`llmc/tk/`](../llmc/tk/) also hold the NeuralFn
+coverage kernels (`*_ext.cuh`, `moe.cuh`, `sampling.cuh`, `tk/*_sm120.cuh`, …)
+and [`llmc/mhc.cuh`](../llmc/mhc.cuh). No trainer includes them, so they do not
+affect the mix on any target. They are listed in
+[kernel-reference.md](kernel-reference.md#extension-kernels-not-wired-into-a-trainer).
+
+
+================================================================================
+## 8. docs/kernel-reference.md
 ================================================================================
 
 # Kernel reference
@@ -1737,6 +2266,18 @@ forward pass.
 The principle: **TK earns its keep on tile-MMA ops** (GEMM, MHA, LayerNorm).
 Element-wise / gather-scatter / 1D-reduction kernels are kept verbatim from
 `llm.c` — TK adds nothing there.
+
+The implementation behind each wrapper depends on the GPU build target.
+[gpu-targets.md](gpu-targets.md) is the exact per-target matrix; in short:
+
+| Target | GEMM | GPT attention | LayerNorm forward | RoPE / GQA |
+|---|---|---|---|---|
+| `SM90` (H100) | TK `gemm_h100` | TK `attention_h100` | TK `layernorm_tk` | TK |
+| `SM100` / `SM103` | CUDA correctness kernels | CUDA correctness kernels | CUDA | CUDA |
+| `SM120` default | cuBLASLt + cuBLAS | TK `attention_sm120` | CUDA | CUDA |
+| `SM120` with `SM120_USE_CUBLASLT_GEMM=0` | TK `gemm_sm120` | TK `attention_sm120` | CUDA | CUDA |
+
+The mapping table below names the SM90 TK template for each wrapper.
 
 ## Mapping table
 
@@ -1750,7 +2291,7 @@ Element-wise / gather-scatter / 1D-reduction kernels are kept verbatim from
 | Bias+GELU epilogue (opt-in GPT-2 MLP up-projection) | `llmc/matmul.cuh::matmul_forward_gelu` | [`llmc/tk/gemm_h100.cuh`](../llmc/tk/gemm_h100.cuh) | parallels llm.c's fused GELU aux path | 🟡 compile-wired behind `-ge 1`; H100 runtime pending |
 | Attention forward (MHA) | [`llmc/attention.cuh`](../llmc/attention.cuh) | [`llmc/tk/attention_h100.cuh`](../llmc/tk/attention_h100.cuh) | `llm.c/llmc/attention.cuh:195` | ✅ M2 compile-wired — TK fast path for `T % 192 == 0`; padded TK path for other lengths |
 | Attention backward (MHA) | [`llmc/attention.cuh`](../llmc/attention.cuh) | [`llmc/tk/attention_h100.cuh`](../llmc/tk/attention_h100.cuh) | `llm.c/llmc/attention.cuh:239` | ✅ M3 compile-wired — TK `bwd_attend_prep_ker` / `bwd_attend_ker` fast path; slow CUDA fallback for unsupported shapes; runtime parity pending |
-| QKV permute / unpermute | [`llmc/attention.cuh`](../llmc/attention.cuh) | — | verbatim from `llm.c/llmc/attention.cuh:14-83` | ✅ verbatim |
+| QKV permute / unpermute | [`llmc/attention.cuh`](../llmc/attention.cuh) | — | verbatim from `llm.c/llmc/attention.cuh:14-83` | ✅ verbatim; bypassed by SM120 packed-QKV fast path |
 | Attention forward (GQA + RoPE, Llama-3) | [`llmc/attention_gqa.cuh`](../llmc/attention_gqa.cuh) | [`llmc/tk/attention_gqa_h100.cuh`](../llmc/tk/attention_gqa_h100.cuh) | none — new kernel | 🟡 M6 — TK causal forward for supported H100 shapes; Q/K tile-load RoPE for supported shapes; CUDA fallback |
 | Attention backward (GQA + RoPE, Llama-3) | [`llmc/attention_gqa.cuh`](../llmc/attention_gqa.cuh) | [`llmc/tk/attention_gqa_h100.cuh`](../llmc/tk/attention_gqa_h100.cuh) | none — new kernel | 🟡 M6 — TK supported-shape backward compile-wired with tile-load RoPE; CUDA fallback; runtime pending |
 | LayerNorm forward | [`llmc/layernorm.cuh`](../llmc/layernorm.cuh) | [`llmc/tk/layernorm_tk.cuh`](../llmc/tk/layernorm_tk.cuh) | `llm.c/llmc/layernorm.cuh:433` | ✅ M2 compile-wired; `test_layernorm` compile-ready — TK fork for supported widths, CUDA fallback retained |
@@ -1760,7 +2301,11 @@ Element-wise / gather-scatter / 1D-reduction kernels are kept verbatim from
 | RoPE forward / backward (Llama-3) | [`llmc/rope.cuh`](../llmc/rope.cuh) | [`llmc/tk/rope_tk.cuh`](../llmc/tk/rope_tk.cuh) | wrap `ThunderKittens/kernels/rotary/rotary.cu`; backward = inverse rotation with `sin -> -sin` | ✅ M6 compile-wired; `test_rope` compile-ready; runtime pending |
 | GELU forward / backward-inplace | [`llmc/gelu.cuh`](../llmc/gelu.cuh) | — | `llm.c/llmc/gelu.cuh:50,59` | ✅ verbatim |
 | SwiGLU (Llama-3) | [`llmc/swiglu.cuh`](../llmc/swiglu.cuh) | — | none — new, plain CUDA elementwise fwd/bwd | ✅ M6 compile-wired; `test_swiglu` compile-ready; runtime pending |
-| Cross-entropy + softmax + dlogits (fused) | [`llmc/fused_classifier.cuh`](../llmc/fused_classifier.cuh) | — | `llm.c/llmc/fused_classifier.cuh:140` | ✅ verbatim |
+| GPT-2 MLP activation selector (`-af`) | [`llmc/activation_select.cuh`](../llmc/activation_select.cuh) | — | none — new; dispatches to `gelu.cuh`, `activations.cuh`, `swiglu.cuh`, `sd_swiglu.cuh` | ✅ wired into `train_gpt2.cu`; see [activations.md](activations.md) |
+| ReLU / SiLU / ReLU² / PReLU / SD-PReLU | [`llmc/activations.cuh`](../llmc/activations.cuh) | — | none — new, plain CUDA elementwise fwd/bwd | ✅ wired through `-af` |
+| GEGLU (`gelu(gate) * up`) | [`llmc/swiglu.cuh`](../llmc/swiglu.cuh) | — | none — new, plain CUDA | ✅ wired through `-af geglu` |
+| SD-SwiGLU | [`llmc/sd_swiglu.cuh`](../llmc/sd_swiglu.cuh) | — | none — new, plain CUDA | ✅ wired through `-af sd-swiglu`; `test_sd_swiglu` |
+| Cross-entropy + softmax + dlogits (fused) | [`llmc/fused_classifier.cuh`](../llmc/fused_classifier.cuh) | — | `llm.c/llmc/fused_classifier.cuh:140` | ✅ CUDA baseline; SM120 uses a two-pass 1024-thread softmax path |
 | AdamW step | [`llmc/adamw.cuh`](../llmc/adamw.cuh) | — | `llm.c/llmc/adamw.cuh:75,91` | ✅ verbatim |
 | `init_from_master` | `llmc/adamw.cuh` | — | verbatim | ✅ |
 | `global_norm_squared` (grad-clip norm) | [`llmc/global_norm.cuh`](../llmc/global_norm.cuh) | — | `llm.c/llmc/global_norm.cuh:69` | ✅ verbatim |
@@ -1793,6 +2338,13 @@ loads B as row-major `(N, K)`, matching llm.c's dense weight layout `(OC, C)`.
 bias+GELU aliases add bias and GELU in the finish path after WGMMA and can TMA
 store a pre-GELU auxiliary buffer for backward.
 
+This Hopper WGMMA wrapper is instantiated only for `SM90`. `SM100` and `SM103`
+dispatch to plain CUDA BF16 correctness kernels. `SM120` dispatches to
+cuBLASLt/cuBLAS by default, or to the warp-scope TK GEMM in
+[`llmc/tk/gemm_sm120.cuh`](../llmc/tk/gemm_sm120.cuh) when built with
+`SM120_USE_CUBLASLT_GEMM=0`. See [gpu-targets.md](gpu-targets.md) for the
+per-shape routing.
+
 ### Shape constraints
 
 | Symbol | Constraint | Why |
@@ -1820,7 +2372,13 @@ The default path keeps bias and GELU separate: bias is added in
 MLP up-projection can opt into `matmul_forward_gelu(out, pre_gelu, ...)`, which
 uses the TK finish path to apply bias, store the pre-GELU buffer, and write GELU
 output. The trainer exposes this behind `-ge 1`, but the default remains `-ge 0`
-until H100 numerical validation and profiling are done.
+on non-SM120 builds until H100 numerical validation and profiling are done.
+SM120 builds default to `-ge 1` after RTX 5090 3-step validation showed it
+faster than explicit CUDA GELU on the current pure-TK path.
+The SM120 pure-TK forward dispatcher also enables `LLMK_SM120_FORWARD_N96=1`
+by default so GPT-2 widths divisible by 96 use the 128x96 tile instead of the
+older 256x64/128x64 choices; `LLMK_SM120_FORWARD_N96=0` remains an A/B escape
+hatch.
 
 ### Backward signature (M3)
 
@@ -1831,22 +2389,49 @@ inline void matmul_backward(floatX* dinp, floatX* dweight, floatX* dbias,
                             int B, int T, int C, int OC, cudaStream_t stream,
                             bool dweight_accumulate = true,
                             floatX* dweight_accum_scratch = nullptr,
-                            size_t dweight_accum_scratch_elements = 0);
+                            size_t dweight_accum_scratch_elements = 0,
+                            floatX* pre_gelu = nullptr,
+                            bool fuse_backward_gelu = false);
 ```
+
+`pre_gelu` + `fuse_backward_gelu` request the fused dGELU dInput path; callers
+must first check `matmul_backward_gelu_fusion_supported()`, which is true only
+on `SM120`.
 
 Current status:
 
 1. `dinp (B*T, C) = dout (B*T, OC) · weight(OC, C)` — wired through the existing TK `A*B` GEMM.
-2. `dweight (OC, C) = doutᵀ (OC, B*T) · inp (B*T, C)` — wired through TK `A^T*B`. For accumulated micro-steps, the product lands in the caller-provided aligned scratch buffer and a small add kernel applies `dweight += scratch`.
-3. `dbias (OC) = column-sum of dout over B*T` — `matmul_backward_bias_kernel9` followed by `reduce_add_sum_kernel` when `dbias_buffer` is available. Both kernels are verbatim from llm.c.
+   On SM120 pure-TK builds, `LLMK_SM120_FUSE_DGELU=1` is now the default when
+   the trainer uses `-ge 1`, fusing the MLP GELU backward into the `fcproj`
+   dInput GEMM. The fused SM120 path uses in-place register-layout swaps and
+   an approximate dGELU tanh (`LLMK_SM120_APPROX_DGELU_TANH=1`) by default
+   after RTX 5090 smoke and 3-step validation; both knobs remain explicit A/B
+   fallbacks. In the cuBLASLt-backed SM120 trainer build,
+   `LLMK_SM120_USE_TK_FUSED_DGELU_DINP` can opt the `fcproj` fused dGELU dInput
+   row into the TK path with exact dGELU tanh for A/B rounds, but the default
+   remains cuBLASLt after the exact TK selector regressed x10 TinyStories
+   timing.
+2. `dweight (OC, C) = doutᵀ (OC, B*T) · inp (B*T, C)` — wired through TK `A^T*B`. For accumulated micro-steps, the product lands in the caller-provided aligned scratch buffer and a small add kernel applies `dweight += scratch`. SM120 pure-TK defaults to 8-way split-K (`LLMK_SM120_DWEIGHT_SPLIT_K=8`) after the current N96+dGELU trainer rerun favored fewer qkv part launches.
+   The SM120 TN swizzle now defaults to `LLMK_SM120_DWEIGHT_SUPER_M=2`; `1`
+   fails smoke, while `3`, `4`, and higher tested values were slower or mixed
+   in 3-step validation.
+3. `dbias (OC) = column-sum of dout over B*T` — `matmul_backward_bias_kernel9` followed by `reduce_add_sum_kernel` when `dbias_buffer` is available. Both kernels are verbatim from llm.c. SM120 keeps the same kernels but uses a 512-thread launch block by default (`LLMK_SM120_BIAS_BLOCK_SIZE`) after RTX 5090 timing showed it faster than the H100-derived 768-thread choice.
 
 The slow CUDA dWeight kernel remains only as a fallback for unsupported TK shapes
 or missing scratch capacity.
 
-## TK MHA (`llmc/attention.cuh`, `llmc/tk/attention_h100.cuh`) — M2/M3
+## TK MHA (`llmc/attention.cuh`, `llmc/tk/attention_h100.cuh`, `llmc/tk/attention_sm120.cuh`) — M2/M3
 
 Wrap `fwd_attend_ker`, `bwd_attend_prep_ker`, and `bwd_attend_ker` from
-`ThunderKittens/kernels/attention/mha_h100/mha_h100.cu`.
+`ThunderKittens/kernels/attention/mha_h100/mha_h100.cu` on H100. SM120 uses
+the local warp-scope FlashAttention-2 style implementation in
+`llmc/tk/attention_sm120.cuh`.
+
+The Hopper WGMMA/TMA attention kernels are instantiated only for `SM90`.
+`SM100` and `SM103` use the plain CUDA forward kernel and the recompute CUDA
+backward kernels. SM120 dispatches to the custom warp-scope TK forward and
+backward paths for `HS ∈ {64, 128}`; `HS=128` backward is numerically correct
+but slower than `HS=64` (`bwd_supports_head_dim` in `attention_sm120.cuh`).
 
 ### Constraints
 
@@ -1858,13 +2443,32 @@ Wrap `fwd_attend_ker`, `bwd_attend_prep_ker`, and `bwd_attend_ker` from
 - The copied TK backward launch covers sequence lengths divisible by
   `4 * 16 * 4 = 256`. GPT-2 `T=1024` is covered. Other backward shapes fall
   back to the slow CUDA recompute baseline until padded backward dispatch lands.
+- The SM120 path uses independently tuned tile sizes: 32 rows for forward and
+  16 rows for backward by default. `LLMK_SM120_ATTN_FWD_BLOCK`,
+  `LLMK_SM120_ATTN_BWD_BLOCK`, or the shorthand `LLMK_SM120_ATTN_BLOCK` can be
+  used for controlled experiments; 64-row tiles are correct but slower on RTX
+  5090 GPT-2 training.
 - BF16 only (same as the rest of v1).
 
 ### Layout glue
 
-llm.c's `permute_kernel` and `unpermute_kernel` (`llm.c/llmc/attention.cuh:14-83`)
-reshape between the QKV layout `(B, T, 3, NH, HS)` produced by the QKV matmul
-and the `(B, NH, T, HS)` layout the TK MHA kernel expects. Port verbatim.
+Generic and H100 GPT attention keep llm.c's `permute_kernel` and
+`unpermute_kernel` (`llm.c/llmc/attention.cuh:14-83`) to reshape between the
+QKV layout `(B, T, 3, NH, HS)` produced by the QKV matmul and the
+`(B, NH, T, HS)` layout the TK MHA kernel expects. The SM120 GPT-2 trainer fast
+path instead stores the QKV projection directly in the saved packed-QKV
+activation slot and calls `attention_forward_packed_qkv` /
+`attention_backward_packed_qkv`. That path loads packed Q/K/V directly, writes
+the forward output as `(B, T, C)`, and writes packed dQ/dK/dV directly into the
+QKV input-gradient buffer. Builds that disable SM120 TK backward or enable the
+atomic-dQ experiment fall back to the generic permuted layout so the forward
+and backward saved layouts stay consistent.
+
+Optional Torch SDPA attention benchmarks now cover separated Q/K/V,
+trainer-shaped packed QKV through strided views, and packed QKV with explicit
+Q/K/V materialization. The separated Torch row is faster than packed TK and is
+kept as Python-side reference evidence, but both trainer-shaped Torch rows are
+slower than the SM120 packed TK path, so the trainer remains on TK.
 
 ### Signatures
 
@@ -1878,21 +2482,39 @@ inline void attention_backward(floatX* dinp, floatX* dqkvr,
                                const floatX* dout, const floatX* qkvr, const floatX* att,
                                int B, int T, int C, int NH,
                                cudaStream_t stream);
+inline void attention_forward_packed_qkv(floatX* out, floatX* att,
+                                         const floatX* qkv_packed,
+                                         int B, int T, int C, int NH,
+                                         cudaStream_t stream);
+inline void attention_backward_packed_qkv(floatX* dinp, floatX* datt,
+                                          const floatX* scratch, const floatX* dout,
+                                          const floatX* qkv_packed, const floatX* att,
+                                          int B, int T, int C, int NH,
+                                          cudaStream_t stream);
 ```
 
-Match `llm.c/llmc/attention.cuh:195,239`.
+`attention_forward` and `attention_backward` match
+`llm.c/llmc/attention.cuh:195,239`. The packed-QKV signatures are SM120-only
+GPT-2 trainer fast paths.
 
 The M3 backward fast path reads the forward-saved LSE from `att`, permutes the
 saved forward output from `scratch`, permutes `dout`, calls TK
 `bwd_attend_prep_ker` and `bwd_attend_ker`, converts float Q/K/V gradients back
-to bf16, then reuses the verbatim `permute_kernel_backward` glue. Unsupported
-head dimensions or sequence lengths use the slow recompute baseline.
+to bf16, then reuses the verbatim `permute_kernel_backward` glue. On SM120 the
+forward-output/dout permutation and `D = rowsum(dO * O)` prep are fused into a
+small CUDA helper before the TK backward launch. The default SM120 path also
+uses the packed-QKV backward launcher, so the TK kernel reads packed Q/K/V and
+writes packed bf16 gradients directly without the final
+`permute_kernel_backward` glue. Unsupported head dimensions, sequence lengths,
+or fallback build modes use the slow recompute baseline or the generic permuted
+TK path.
 
 Validation plan: [`dev/cuda/test_attention.cu`](../dev/cuda/test_attention.cu)
 compile-wires an independent CPU-reference smoke harness. It covers direct TK
 forward plus fallback backward at `T=192`, and padded TK forward plus
-supported-shape TK backward at `T=256`. Runtime numerical validation still
-needs a compatible H100 driver/runtime.
+supported-shape TK backward at `T=256`, plus an SM120-only packed-QKV forward
+and backward case at `T=256`. Runtime numerical validation still needs a
+compatible H100 driver/runtime for the Hopper wrappers.
 
 ## TK LayerNorm (`llmc/layernorm.cuh`, `llmc/tk/layernorm_tk.cuh`) — M2/M3
 
@@ -1971,6 +2593,9 @@ Runtime numerical validation waits for a compatible H100 driver/runtime.
 Wrap `ThunderKittens/kernels/rotary/rotary.cu`. Backward is the same forward
 op with `(sin, -cos)` swapped — no separate kernel needed.
 
+On `SM100`, `SM103` and `SM120` the wrapper uses the plain CUDA
+`rope_cuda_kernel`; the TK LCSF RoPE fork is compiled only for `SM90`.
+
 `dev/cuda/test_rope.cu` adds a CPU-reference smoke harness for HS=64 and
 HS=128 forward plus inverse-rotation backward. Runtime execution waits for a
 compatible H100 driver/runtime.
@@ -2007,16 +2632,16 @@ and `dup` from the saved gate/up tensors. No TK benefit.
 `dev/cuda/test_swiglu.cu` adds a CPU-reference smoke harness for forward,
 `dgate`, and `dup`.
 
-## Plain-CUDA kernels (kept verbatim)
+## Plain-CUDA kernels
 
-These are imported from llm.c with no changes beyond `#include`s. The comment
-header in each file points to the upstream source.
+These are imported from llm.c unless the notes call out an architecture-specific
+repair. The comment header in each file points to the upstream source.
 
 | File | Purpose | Notes |
 |---|---|---|
 | [`llmc/encoder.cuh`](../llmc/encoder.cuh) | Token + position embedding fwd/bwd | Sparse gather + bucketed deterministic scatter — wrong workload for TK |
 | [`llmc/gelu.cuh`](../llmc/gelu.cuh) | GELU fwd + in-place backward | TK's flux GELU is fused with matmul, not standalone |
-| [`llmc/fused_classifier.cuh`](../llmc/fused_classifier.cuh) | Cross-entropy + softmax + dlogits, fused | Block-wide online softmax over `V = 50304` (GPT-2) or `128256` (Llama-3). Optional v2 TK-ification. |
+| [`llmc/fused_classifier.cuh`](../llmc/fused_classifier.cuh) | Cross-entropy + softmax + dlogits, fused | Block-wide softmax over `V = 50304` (GPT-2) or `128256` (Llama-3). SM120 uses a two-pass vectorized traversal to avoid the upstream reverse/tail hang at 128+ threads. Optional v2 TK/Triton replacement. |
 | [`llmc/adamw.cuh`](../llmc/adamw.cuh) | AdamW step + `init_from_master` | Element-wise |
 | [`llmc/global_norm.cuh`](../llmc/global_norm.cuh) | Grad-clip norm | Element-wise reduction |
 | [`llmc/zero.cuh`](../llmc/zero.cuh) | NCCL + ZeRO-0/1/2/3 + multi-node init; ZeRO-3 parameter shards all-gather into the full compute layout | NCCL operates on opaque buffers — compatible with TK kernels |
@@ -2030,11 +2655,432 @@ header in each file points to the upstream source.
 | [`llmc/logger.h`](../llmc/logger.h) | Append-only training log | |
 | [`llmc/utils.h`](../llmc/utils.h) | `fopenCheck`, `freadCheck`, `mallocCheck`, etc. | |
 
-`llmc/cublas_common.h` is a stub kept only for symbol-name compatibility — no
-cuBLAS / cuBLASLt symbol is referenced in v1.
+`llmc/cublas_common.h` is a stub kept only for symbol-name compatibility. cuBLAS
+and cuBLASLt are referenced only by `SM120` builds with
+`SM120_USE_CUBLASLT_GEMM=1` (the SM120 default), through the
+`llmk::cublaslt_sm120` namespace in [`llmc/matmul.cuh`](../llmc/matmul.cuh);
+`SM90`, `SM100` and `SM103` binaries link neither library.
+
+## GPT-2 MLP activations
+
+`train_gpt2.cu` selects its MLP nonlinearity with `-af`. All activation
+kernels are plain CUDA elementwise kernels shared by every GPU target.
+[activations.md](activations.md) documents each mode, including the
+project-specific `sd-prelu`, `sd-swiglu`, `ensemble` and `moa`.
+
+| Header | Public entry points |
+|---|---|
+| [`llmc/activation_select.cuh`](../llmc/activation_select.cuh) | `ActivationType`, `activation_type_from_string`, `activation_type_to_string`, `activation_forward`, `activation_backward_inplace`, `gated_forward`, `gated_backward`, `ensemble_forward`, `ensemble_backward_inplace`, `MOA_CANDIDATES` |
+| [`llmc/activations.cuh`](../llmc/activations.cuh) | `act_relu_*`, `act_silu_*`, `act_relu2_*`, `act_prelu_forward`, `act_prelu_backward_input`, `act_prelu_slope_grad_accum`, `act_sdprelu_forward`, `act_sdprelu_backward_input`, `act_sdprelu_param_grad_accum` |
+| [`llmc/sd_swiglu.cuh`](../llmc/sd_swiglu.cuh) | `sdswiglu_forward`, `sdswiglu_backward`, `SD_SWIGLU_ABI` |
+| [`llmc/swiglu.cuh`](../llmc/swiglu.cuh) | `swiglu_forward`, `swiglu_backward`, `geglu_forward`, `geglu_backward` |
+
+## Extension kernels not wired into a trainer
+
+These headers compile against `cuda_common.h` / `cuda_utils.cuh` but are not
+included by `train_gpt2.cu` or `train_llama3.cu`, so they are not part of any
+target's training kernel mix. Per-kernel completion status is tracked in
+[`../nfn-coverage-todo.md`](../nfn-coverage-todo.md).
+
+| Group | Files |
+|---|---|
+| Residual mixing | [`llmc/mhc.cuh`](../llmc/mhc.cuh) — Manifold-Constrained Hyper-Connection residual (`mhc_forward`, `mhc_backward`); smoke target `make test_mhc` |
+| Elementwise, losses, sampling | `llmc/activations.cuh` (the activations beyond those used by `-af`), `llmc/losses.cuh`, `llmc/sampling.cuh`, `llmc/misc_ext.cuh`, `llmc/shape_utils.cuh` |
+| Attention and position | `llmc/attention_ext.cuh`, `llmc/rope_ext.cuh`, `llmc/kv_cache.cuh`, `llmc/long_context.cuh` |
+| Normalization, embedding, convolution | `llmc/norms_ext.cuh`, `llmc/embed.cuh`, `llmc/conv.cuh` |
+| GEMM, quantization, FP8 | `llmc/gemm_ext.cuh`, `llmc/quantize.cuh`, `llmc/fp8.cuh` |
+| Routing, MoE, state-space, RL | `llmc/moe.cuh`, `llmc/routing_misc.cuh`, `llmc/ssm.cuh`, `llmc/rl.cuh` |
+| Optimizers and training infrastructure | `llmc/optimizers_ext.cuh`, `llmc/train_infra.cuh`, `llmc/train_hooks.cuh`, `llmc/distributed_ext.cuh` |
+| Vendor-library wrappers | `llmc/cublas_ext.cu` / `.cuh`, `llmc/cudnn_ext.cu` / `.cuh` |
+| ThunderKittens SM120 kernels | `llmc/tk/*_sm120.cuh` other than `attention_sm120.cuh` and `gemm_sm120.cuh`, plus `llmc/tk/tk20_ext.cuh`. `llmc/tk/elementwise_sm120.cuh` is exercised by `make bench_prelu DEVICE_ARCH=SM120`. |
+
 
 ================================================================================
-## 8. docs/precision.md
+## 9. docs/activations.md
+================================================================================
+
+# MLP activations (`-af`)
+
+The GPT-2 / GPT-3 trainer (`train_gpt2cu`) chooses its MLP nonlinearity at
+launch with `-af <name>`. This page lists every mode, and documents in detail
+the ones that are **not standard published activations**: `sd-prelu`,
+`sd-swiglu`, `ensemble`, and `moa`.
+
+Source of truth: [`llmc/activation_select.cuh`](../llmc/activation_select.cuh)
+(enum, parser, dispatch), [`llmc/activations.cuh`](../llmc/activations.cuh)
+(pointwise and parametric kernels), [`llmc/sd_swiglu.cuh`](../llmc/sd_swiglu.cuh),
+[`llmc/swiglu.cuh`](../llmc/swiglu.cuh), [`llmc/gelu.cuh`](../llmc/gelu.cuh),
+and the MLP section of `gpt2_forward` / `gpt2_backward_and_reduce` in
+[`train_gpt2.cu`](../train_gpt2.cu).
+
+`train_llama3cu` does not take `-af`; it always uses SwiGLU.
+
+## All modes
+
+| `-af` value | Enum (`ActivationType`) | Shape | Standard? | Extra parameters per layer |
+|---|---|---|---|---|
+| `gelu` (default) | `ACTIVATION_GELU = 0` | pointwise | standard (tanh-approximate GELU) | none |
+| `relu` | `ACTIVATION_RELU = 1` | pointwise | standard | none |
+| `silu` | `ACTIVATION_SILU = 2` | pointwise | standard (SiLU / Swish) | none |
+| `swiglu` | `ACTIVATION_SWIGLU = 3` | gated | standard (`silu(gate) * up`) | gate projection `4C × C` |
+| `geglu` | `ACTIVATION_GEGLU = 4` | gated | standard (`gelu(gate) * up`) | gate projection `4C × C` |
+| `relu2` | `ACTIVATION_RELU2 = 5` | pointwise | standard (squared ReLU, `relu(x)^2`) | none |
+| `ensemble` | `ACTIVATION_ENSEMBLE = 6` | pointwise | **project-specific** | none |
+| `moa` | `ACTIVATION_MOA = 7` | pointwise (mode) | **project-specific** | none |
+| `prelu` | `ACTIVATION_PRELU = 8` | parametric | standard (PReLU, per-channel slope) | slope vector `4C` |
+| `sd-prelu` | `ACTIVATION_SDPRELU = 9` | parametric | **project-specific** | 2 scalars (stored in a 64-slot block) |
+| `sd-swiglu` | `ACTIVATION_SDSWIGLU = 10` | gated + parametric | **project-specific** | gate projection `4C × C` + 2 scalars (64-slot block) |
+
+The parser is case-insensitive and accepts these aliases:
+`swish` → `silu`, `relu_sq` / `relusq` → `relu2`, `sdprelu` / `dtsgprelu` →
+`sd-prelu`, `sdswiglu` / `sd_swiglu` → `sd-swiglu`. An unknown name prints the
+usage text and exits.
+
+## The three MLP shapes
+
+`C` is the model width; the hidden width is always `4C`, so the down-projection
+`fcprojw` (`4C → C`) is shared by every mode.
+
+```mermaid
+flowchart LR
+    subgraph Pointwise["pointwise: gelu, relu, silu, relu2, ensemble, moa"]
+        P0["ln2 output"] --> P1["fcw: C to 4C, bias"]
+        P1 --> P2["activation, elementwise"]
+        P2 --> P3["fcprojw: 4C to C, bias"]
+    end
+    subgraph Parametric["parametric: prelu, sd-prelu"]
+        Q0["ln2 output"] --> Q1["fcw: C to 4C, bias"]
+        Q1 --> Q2["activation with learned fcpreluw"]
+        Q2 --> Q3["fcprojw: 4C to C, bias"]
+    end
+    subgraph Gated["gated: swiglu, geglu, sd-swiglu"]
+        G0["ln2 output"] --> G1["fcw up: C to 4C, bias"]
+        G0 --> G2["fcgatew gate: C to 4C, no bias"]
+        G2 --> G3["gate function"]
+        G1 --> G4["multiply"]
+        G3 --> G4
+        G4 --> G5["fcprojw: 4C to C, bias"]
+    end
+```
+
+## Project-specific activations
+
+### `sd-prelu` — Semantic-gated, Depth-tempered PReLU
+
+Design rationale: [`../DTSG-PReLU.md`](../DTSG-PReLU.md).
+
+```text
+a   = 0.30 * sigmoid(theta_a)          a in [0, 0.30)
+b   = 0.50 + softplus(theta_b)         b in (0.50, inf)
+phi(x) = x * (a + (1 - a) * sigmoid(b * x))
+```
+
+- A smooth bridge between two standard activations: as `b → ∞` it approaches
+  PReLU `max(x, a*x)`; at `a = 0, b = 1` it is SiLU.
+- `a` sets how much negative input survives; `b` sets how sharply the gate
+  switches.
+- **Learned parameters:** two raw scalars per layer, `theta_a` and `theta_b`,
+  shared by every hidden channel and token of that layer.
+- **Initialization** (random-init path in `train_gpt2.cu`, used when the
+  model is built from a descriptor): `a = 0.10` in every layer; `b` is
+  *depth-tempered*,
+  `b_l = 1.0 * exp(0.50 * l / (L - 1))` for layer `l` of `L`
+  (`b = 1.0` when `L = 1`), so deeper layers start with sharper gates.
+- **Numerics:** the sigmoid argument is clamped to `[-20, 20]`.
+- **Kernels** (plain CUDA, in `activations.cuh`): `act_sdprelu_forward`,
+  `act_sdprelu_backward_input`, `act_sdprelu_param_grad_accum` (an fp32
+  reduction of `d/da`, `d/db` followed by the chain to `theta`).
+
+Constants in `activation_select.cuh`:
+
+| Constant | Value | Meaning |
+|---|---|---|
+| `SDPRELU_ALPHA_MAX` | `0.30` | upper bound of `a` |
+| `SDPRELU_BETA_MIN` | `0.50` | lower bound of `b` |
+| `SDPRELU_ALPHA_INIT` | `0.10` | initial `a` |
+| `SDPRELU_BETA_INIT` | `1.00` | initial `b` at layer 0 |
+| `SDPRELU_DEPTH_RHO` | `0.50` | depth-tempering exponent |
+| `SDPRELU_NUM_PARAMS` | `2` | active scalars per layer |
+| `SDPRELU_PARAMS_PER_LAYER` | `64` | stored slots per layer |
+
+Each layer stores 64 slots because every per-layer parameter slice must stay
+128-byte aligned (64 bf16 values = 128 bytes). Only slots 0 and 1 are active;
+slots 2–63 are initialized to zero and always receive a zero gradient.
+
+### `sd-swiglu` — SD-PReLU gate on a separate up projection
+
+Design note: [`../SD-SwiGLU.md`](../SD-SwiGLU.md).
+
+```text
+z = W_gate x            (fcgatew, no bias)
+u = W_up x + b_up       (fcw, fcb)
+q = a + (1 - a) * sigmoid(b * z)
+h = q * u
+out = W_down h + b_down (fcprojw, fcprojb)
+```
+
+- `a` and `b` are the same two bounded, depth-initialized scalars as
+  `sd-prelu`, stored in the same 64-slot block.
+- Unlike SwiGLU there is no `z` factor in the multiplier: `q` lies in
+  `[a, 1]`, so `h` keeps the sign of `u` and `a*|u| <= |h| <= |u|`.
+- Both scalars receive gradients through the gate.
+- **Kernels** (plain CUDA, in `sd_swiglu.cuh`): `sdswiglu_forward`,
+  `sdswiglu_backward` (writes `dgate`, `dup`, and the two scalar gradients).
+- `SD_SWIGLU_ABI = 1`. A dry run prints it:
+
+  ```bash
+  ./train_gpt2cu -e gpt2:d6 -af sd-swiglu -x 0
+  # ... GPT dry run: activation=sd-swiglu sd_swiglu_abi=1
+  ```
+
+### `ensemble` — mean of three activations
+
+```text
+out = (gelu(x) + relu(x) + silu(x)) / 3
+```
+
+One fused kernel pair in `activation_select.cuh` (`ensemble_forward`,
+`ensemble_backward_inplace`); the derivative is the mean of the three
+derivatives. No extra parameters and no extra scratch. The GELU term is
+bit-identical to `gelu.cuh`.
+
+### `moa` — Mixture of Activations
+
+`moa` is a training *mode*, not a function. Every `-ak <K>` steps (default 50)
+the trainer:
+
+1. loads the next training batch;
+2. runs a forward + loss on that batch once per candidate — `gelu`, `relu`,
+   `silu`, `relu2` (`MOA_CANDIDATES`);
+3. commits the candidate with the lowest loss as `model.active_activation`
+   until the next probe, and prints
+   `MoA step <n>: selected <name> (probe loss <x>)`;
+4. reuses the probed batch as micro-step 0 of that training step.
+
+```mermaid
+flowchart TD
+    S["training step"] --> C{"step is a multiple of K?"}
+    C -->|no| T["train with current active_activation"]
+    C -->|yes| L["load next batch"]
+    L --> P["forward + loss with gelu, relu, silu, relu2"]
+    P --> B["active_activation = lowest loss"]
+    B --> T
+    T --> S
+```
+
+Only the four weight-preserving pointwise candidates are mixed, so `moa`
+allocates no gate projection and no parametric tensor: the model has the same
+parameters and layout as a plain pointwise run. `prelu`, `sd-prelu` and the
+gated modes are never candidates. `-ak` values below 1 are treated as 1.
+
+## Parameter layout and checkpoints
+
+`train_gpt2.cu` holds 18 parameter tensors (`NUM_PARAMETER_TENSORS`). Two exist
+only for some modes and are zero-sized otherwise:
+
+| Index | Tensor | Size | Allocated for | Weight decay |
+|---|---|---|---|---|
+| 14 | `fcgatew` | `L × 4C × C` | `swiglu`, `geglu`, `sd-swiglu` | yes |
+| 15 | `fcpreluw` | `L × 4C` | `prelu` (per-channel slope, init `0.25`) | no |
+| 15 | `fcpreluw` | `L × 64` | `sd-prelu`, `sd-swiglu` (`[theta_a, theta_b]` + padding) | no |
+
+Consequences:
+
+- **The activation is not stored in the checkpoint header.** Loading or
+  resuming a `.bin` requires the same `-af` that wrote it; the loader checks
+  the payload size against the tensor sizes implied by `-af`.
+- Gated modes are larger models. Per layer they add `4C × C` gate weights; at
+  `d36`, `C = 1280` that is 1,010,022,144 stored parameters for `sd-swiglu`
+  versus 774,092,544 for `sd-prelu` (figures from `SD-SwiGLU.md`).
+- A checkpoint cannot be moved between layouts by changing the flag
+  (for example `sd-prelu` → `sd-swiglu`).
+- `moa`, `ensemble`, `gelu`, `relu`, `silu` and `relu2` all share one layout,
+  so their checkpoints are interchangeable.
+- [`sample_gpt2.py`](../sample_gpt2.py) loads the standard pointwise layout
+  into `train_gpt2.GPT`; it does not read `fcgatew` or `fcpreluw`.
+
+## Interaction with other flags
+
+| Flag | Interaction |
+|---|---|
+| `-ge` (GELU fusion) | Applies only while the active activation is `gelu`. Every other mode runs the matmul and the activation as separate kernels. |
+| `-r` (recompute) | All modes support `0`, `1`, `2`. Gated modes always recompute the gate pre-activation in backward (it is single-buffered). |
+| `-z` / multi-GPU | Gate, slope and SD scalar gradients are reduced across ranks alongside the other per-layer gradients. |
+| `-x 0` (dry run) | Validates the checkpoint payload for the chosen `-af` and prints `activation=<name> sd_swiglu_abi=<n>`. |
+
+## Kernel stack per GPU target
+
+Every activation kernel on this page is a plain CUDA elementwise kernel and is
+identical on `SM90`, `SM100`, `SM103` and `SM120`. The one exception is `gelu`
+with `-ge 1`, where the activation runs inside the GEMM epilogue
+(TK on SM90 and SM120 pure-TK, cuBLASLt on SM120 default). See
+[gpu-targets.md](gpu-targets.md).
+
+## Running
+
+Directly:
+
+```bash
+./train_gpt2cu -i <train.bin> -j <val.bin> -e d12 -af sd-prelu
+./train_gpt2cu -i <train.bin> -j <val.bin> -e d12 -af moa -ak 25
+```
+
+Through the SM120 TinyStories wrapper [`../train-sm120.sh`](../train-sm120.sh):
+
+```bash
+./train-sm120.sh --activation sd-swiglu
+./train-sm120.sh --activation moa --moa-interval 25
+```
+
+The wrapper lower-cases the name, validates it against the eleven modes, and
+forwards `-af` (plus `-ak` for `moa`).
+
+## Tests and benches
+
+| Target | Covers |
+|---|---|
+| `make test_sd_swiglu` → `./test_sd_swiglu` | SD-SwiGLU forward, `dgate`, `dup`, and both scalar gradients against double-precision host references: signed and zero `up`, gate bounds, saturated tails, partial blocks, accumulation, padding. Under 0.4 MiB of device memory. |
+| `make test_swiglu` → `./test_swiglu` | SwiGLU forward and backward |
+| `make test_gelu` → `./test_gelu` | GELU forward and backward |
+| `make bench_prelu DEVICE_ARCH=SM120` → `./bench_prelu` | PReLU forward throughput: the `activations.cuh` kernel against two ThunderKittens elementwise variants |
+
+`relu`, `silu`, `relu2`, `ensemble`, `prelu`, `sd-prelu` and `moa` have no
+dedicated smoke target.
+
+## Not an activation: MHC
+
+[`llmc/mhc.cuh`](../llmc/mhc.cuh) implements the Manifold-Constrained
+Hyper-Connection residual mix
+(`y = sqrt(1 - beta^2) * residual + beta * delta`, `beta = sigmoid(beta_logit)`
+per channel). It replaces a residual add rather than an activation, has its own
+smoke target (`make test_mhc`), and is not wired into either trainer. See
+[kernel-reference.md](kernel-reference.md#extension-kernels-not-wired-into-a-trainer).
+
+
+================================================================================
+## 10. docs/sm120-rtx5090-baseline.md
+================================================================================
+
+# SM120 RTX 5090 Baseline
+
+This baseline is the fastest validated SM120 setup from the pre-per-round
+commit phase that the user identified as the keeper baseline. It is the
+reference point for future "best of the best" kernel selection work, regardless
+of whether the winning path is ThunderKittens, cuBLASLt, Triton, or a mixed
+selector.
+
+## Source State
+
+- Historical record commit: `2255fcd4`
+- Restored code state: `2255fcd4` source scope plus the later SM120
+  no-master default from `d818239`
+- Restored source scope:
+  - `Makefile`
+  - `train_gpt2.cu`
+  - `llmc/attention.cuh`
+  - `llmc/matmul.cuh`
+  - `llmc/tk/attention_sm120.cuh`
+  - `llmc/tk/gemm_sm120.cuh`
+  - `dev/cuda/bench_sm120_matmul.cu`
+  - `dev/cuda/test_matmul.cu`
+  - `docs/cli-reference.md`
+  - `docs/kernel-reference.md`
+
+## Build
+
+Use the default SM120 cuBLASLt-backed GEMM path:
+
+```bash
+make -j test_matmul test_attention bench_sm120_matmul train_gpt2cu \
+    DEVICE_ARCH=SM120 \
+    SM120_USE_CUBLASLT_GEMM=1 \
+    NO_MULTI_GPU=1 \
+    NO_USE_MPI=1
+```
+
+The baseline Makefile defines `LLMK_SM120_USE_CUBLASLT_GEMM` for this build
+and links `-lcublasLt -lcublas`. It does not define
+`LLMK_SM120_CACHE_CUBLASLT_PLANS` by default in this restored baseline.
+
+## Relevant Defaults
+
+- `FORCE_NVCC_O=3`
+- `SM120_USE_CUBLASLT_GEMM=1`
+- SM120 trainer builds disable FP32 master weights by default
+  (`use_master_weights=0`; pass `-w 1` to force the slower master-copy path)
+- SM120 cuBLASLt trainer builds keep fused GELU by default (`gelu_fusion=1`)
+- Pure SM120 TK trainer builds default to explicit GELU (`gelu_fusion=0`)
+- SM120 packed-QKV attention fast path is enabled
+- `LLMK_SM120_ATTN_FWD_BLOCK=32`
+- `LLMK_SM120_ATTN_BWD_BLOCK=16`
+- `LLMK_SM120_BIAS_BLOCK_SIZE=512`
+- `LLMK_SM120_K_TILE=32`
+- `LLMK_SM120_SUPER_M=8`
+- `LLMK_SM120_HUGE_N_K_TILE=64`
+- `LLMK_SM120_GRAD_K_TILE=64`
+- `LLMK_SM120_DINP_SUPER_M=LLMK_SM120_SUPER_M`
+- `LLMK_SM120_DWEIGHT_SUPER_M=2`
+- `LLMK_SM120_INPLACE_LAYOUT_SWAP=1`
+- `LLMK_SM120_FAST_DGELU=1`
+- `LLMK_SM120_APPROX_DGELU_TANH=1`
+
+## Validation Command
+
+Use the TinyStories command capped at 3 training steps. The SM120 source default
+must print `use_master_weights disabled` and `gelu_fusion 1`.
+
+```bash
+./train_gpt2cu \
+    -i "dev/data/tinystories/TinyStories_train.bin" \
+    -j "dev/data/tinystories/TinyStories_val.bin" \
+    -o "log124M/5090_S" \
+    -v 250 -s 20000 -g 144 \
+    -h 0 \
+    -b 64 -t 1024 -d 524288 \
+    -r 0 \
+    -z 1 \
+    -c 0.1 \
+    -l 0.0006 -q 0.0 -u 700 -n 5000 \
+    -y 0 \
+    -e "d12" \
+    -x 3
+```
+
+## Recorded Result
+
+Final restored-default cleanup validation on RTX 5090:
+
+- `test_matmul`: passed `8/8`
+- `test_attention`: passed all 3 smoke shapes, including packed-QKV
+- TinyStories 3-step average: `2525.99 ms`
+- Step timings: `2529.42 ms`, `2529.39 ms`, `2522.60 ms`
+- Throughput range: `207.3k` to `207.6k tok/s`
+
+The supplied llm.c baseline averaged `2818.23 ms` over 3 steps, so this SM120
+cuBLASLt-backed baseline is about `10.4%` faster.
+
+Refreshed verification after restoring the code state on 2026-05-19:
+
+- `test_matmul`: passed `8/8`
+- `test_attention`: passed all 3 smoke shapes, including packed-QKV
+- TinyStories 3-step average: `2508.27 ms`
+- Step timings: `2510.30 ms`, `2506.36 ms`, `2510.18 ms`
+- Throughput range: `208.9k` to `209.2k tok/s`
+- Printed runtime knobs: `use_master_weights disabled`, `gelu_fusion 1`
+
+## Kernel Gap
+
+This baseline is not a pure-TK win. The final `bench_sm120_matmul` pass still
+showed direct pure-TK GEMM behind cuBLASLt on every GPT-2 row, with the worst
+ratio at attention-projection dWeight: `1.77x` slower than cuBLASLt.
+The refreshed 2026-05-19 benchmark still showed material pure-TK dInput and
+dWeight rows behind cuBLASLt, with attention-projection dWeight worst at
+`1.74x`. A few forward rows were competitive or faster in that refresh, so the
+remaining baseline gap is concentrated in the material backward GEMM rows.
+
+
+================================================================================
+## 11. docs/precision.md
 ================================================================================
 
 # Precision
@@ -2071,8 +3117,8 @@ kernels for those) than re-introduce FP16/FP32.
                 "llm.kittens v1 requires PRECISION=BF16. ThunderKittens H100 "
                 "GEMM/MHA kernels are bf16; FP16/FP32 paths are not implemented.");
   ```
-  Hard `static_assert` at the bridge layer, so the GEMM template fails to
-  instantiate on a non-BF16 `floatX`.
+  Hard `static_assert` at the bridge layer, so TK-backed and Blackwell fallback
+  paths both share the same BF16 activation/parameter contract.
 
 - The Makefile sets `-DENABLE_BF16` and never sets `-DENABLE_FP16` /
   `-DENABLE_FP32`. The `PrecisionMode` enum exists in `cuda_common.h` for
@@ -2120,8 +3166,9 @@ Two plausible directions; pick one:
 Either way, removing the `static_assert` in `tk_common.cuh` and the `#error`
 in `cuda_common.h` is the first PR.
 
+
 ================================================================================
-## 9. docs/multi-gpu.md
+## 12. docs/multi-gpu.md
 ================================================================================
 
 # Multi-GPU and multi-node
@@ -2292,8 +3339,9 @@ partitioning diagnostic. On H100/NCCL hosts, `scripts/validate_goal_h100.sh
 zero3-smoke` runs a short GPT-2 `-z 3` training job and validates the resulting
 rank-0 `main.log`.
 
+
 ================================================================================
-## 10. docs/llama3.md
+## 13. docs/llama3.md
 ================================================================================
 
 # Llama-3 (M6 + M7)
@@ -2543,8 +3591,9 @@ SEQ_LEN=8192` for the longer-context variant.
 
 See [testing.md](testing.md) for the rest of the test pyramid.
 
+
 ================================================================================
-## 11. docs/testing.md
+## 14. docs/testing.md
 ================================================================================
 
 # Testing and verification
@@ -2561,7 +3610,7 @@ testing-pyramid summary.
 
 With no arguments the harness runs the `goal-core` H100 gates: preflight, full compile,
 launch-script and Python helper syntax checks, source-level CUDA/NCCL/ZeRO,
-GQA/RoPE, BF16/H100/TK build, GELU-epilogue source, profile-gate source, Llama conversion source, rank-0 training-log evidence, launch-script, and runtime-marker contract guards, CUDA runtime/device-allocation probe, synthetic and prepared
+GQA/RoPE, BF16/Hopper+Blackwell/TK build, GELU-epilogue source, profile-gate source, Llama conversion source, rank-0 training-log evidence, launch-script, and runtime-marker contract guards, CUDA runtime/device-allocation probe, synthetic and prepared
 GPT-2/Llama data artifact metadata checks, host-only C++
 DataLoader/EvalLoader smoke, CPU-only GQA/RoPE PyTorch reference checks,
 synthetic profile parser/threshold checks, synthetic training-log verifier
@@ -2577,12 +3626,15 @@ For local machines without a usable CUDA runtime, `scripts/validate_goal_h100.sh
 host-core` runs the non-CUDA-runtime subset using existing built binaries and
 artifacts.
 The target preflight and CUDA runtime probe default to H100/sm90-class GPUs.
-RTX 5090 hosts have a separate device-only path:
-`scripts/validate_goal_h100.sh rtx5090-device`. It forces
-`DEVICE_TEST_TARGET=rtx5090` and `DEVICE_ARCH=SM120`, skips NCCL/MPI by
-default, and runs only the generic CUDA runtime probe plus the plain CUDA
-SwiGLU smoke. It does not count as runtime evidence for unchecked H100
-`goal.md` items; `goal-complete` still requires H100 evidence.
+Blackwell hosts have separate paths:
+`scripts/validate_goal_h100.sh blackwell-compile` builds model and smoke targets
+for `DEVICE_ARCH=SM100|SM103|SM120`, while
+`scripts/validate_goal_h100.sh blackwell-device` probes a datacenter Blackwell
+runtime with `DEVICE_TEST_TARGET=blackwell` and `DEVICE_ARCH=SM100`. RTX 5090
+hosts can run `scripts/validate_goal_h100.sh rtx5090-device`, which forces
+`DEVICE_TEST_TARGET=rtx5090` and `DEVICE_ARCH=SM120`. These paths do not count
+as runtime evidence for unchecked H100 `goal.md` performance/parity items;
+`goal-complete` still requires H100 evidence.
 Longer phases are explicit:
 
 ```bash
@@ -2598,6 +3650,8 @@ scripts/validate_goal_h100.sh gqa-runtime
 scripts/validate_goal_h100.sh profile-parser
 scripts/validate_goal_h100.sh llama-converter-smoke
 scripts/validate_goal_h100.sh cuda-runtime
+scripts/validate_goal_h100.sh blackwell-compile
+scripts/validate_goal_h100.sh blackwell-device
 scripts/validate_goal_h100.sh rtx5090-device
 scripts/validate_goal_h100.sh starter-pack
 scripts/validate_goal_h100.sh gpt-dry
@@ -2693,9 +3747,10 @@ that GPT-2, every built-in GPT-3 descriptor, and Llama-3 1B/8B local ZeRO shard
 intervals are divisible, non-overlapping, contiguous, and cover exactly
 `total_params / nproc` for 1/2/4/8/16 processes.
 `python dev/validate_build_contracts.py` is also part of `source-guards`; it
-keeps the BF16/H100/TK build contract source-checked by asserting the Makefile
-still builds with `sm_90a`, C++20, TK include paths, `KITTENS_SM90`, and
-`ENABLE_BF16`, while rejecting FP16/FP32 and cuBLAS/cuBLASLt/cuDNN link flags.
+keeps the BF16/Hopper+Blackwell/TK build contract source-checked by asserting
+the Makefile still builds with `sm_90a`, `sm_100a`, `sm_103a`, and `sm_120a`,
+C++20, TK include paths, the matching `KITTENS_SM*` macro, and `ENABLE_BF16`,
+while rejecting FP16/FP32 and cuBLAS/cuBLASLt/cuDNN link flags.
 It also checks the BF16 `floatX` lock, the TK bridge static guards, 128-byte
 alignment, dynamic shared-memory opt-in, and the intentionally empty
 `cublas_common.h` shim.
@@ -2760,9 +3815,10 @@ partial output.
 `scripts/validate_goal_h100.sh cuda-runtime` asserts the `CUDA runtime check
 passed.` marker after the driver/runtime/device-allocation probe completes.
 The probe independently enforces the same target contract as `preflight`:
-H100 by default, or RTX 5090 when `DEVICE_TEST_TARGET=rtx5090` is set.
-In RTX 5090 validate-only mode the harness also requires the
-`CUDA device target: rtx5090` log marker.
+H100 by default, datacenter Blackwell when `DEVICE_TEST_TARGET=blackwell` is
+set, or RTX 5090 when `DEVICE_TEST_TARGET=rtx5090` is set. In Blackwell and
+RTX 5090 validate-only modes the harness also requires the matching
+`CUDA device target: ...` log marker.
 `scripts/validate_goal_h100.sh smoke` asserts `<binary> smoke OK` from each
 kernel smoke binary: `test_matmul`, `test_attention`, `test_layernorm`,
 `test_rope`, `test_rmsnorm`, `test_swiglu`, and `test_attention_gqa`.
@@ -2905,8 +3961,189 @@ Live today:
 - [`dev/cuda/test_swiglu.cu`](../dev/cuda/test_swiglu.cu) →
   `make test_swiglu`. It covers SwiGLU forward, `dgate`, and `dup` against an
   independent CPU reference.
+- [`dev/cuda/test_sd_swiglu.cu`](../dev/cuda/test_sd_swiglu.cu) →
+  `make test_sd_swiglu`. It covers the SD-SwiGLU kernels behind
+  `-af sd-swiglu`: forward, `dgate`, `dup`, and both learned-scalar gradients
+  against double-precision host references, including signed and zero `up`
+  values, gate bounds, saturated tails, partial blocks, accumulation and
+  padding. Not part of `test-kernels`; build it explicitly.
+- [`dev/cuda/test_mhc.cu`](../dev/cuda/test_mhc.cu) → `make test_mhc`.
+  It covers the Manifold-Constrained Hyper-Connection residual in
+  `llmc/mhc.cuh`: forward, `d_residual`, `d_delta`, and `d_beta_logit` against
+  CPU references. Not part of `test-kernels`; build it explicitly.
+- [`dev/cuda/test_gelu.cu`](../dev/cuda/test_gelu.cu) → `make test_gelu`.
+  Forward and in-place backward tanh-approximation GELU.
+- [`dev/cuda/test_fused_classifier.cu`](../dev/cuda/test_fused_classifier.cu) →
+  `make test_fused_classifier`. Loss + dlogits via stable log-softmax over the
+  unaligned-vocab path (`V=1003`, `P=1024`).
+- [`dev/cuda/test_encoder.cu`](../dev/cuda/test_encoder.cu) → `make test_encoder`.
+  Token + position embedding forward (gather-add). Backward is exercised in the
+  whole-model parity gate because of stochastic-rounding nondeterminism.
+- [`dev/cuda/test_adamw.cu`](../dev/cuda/test_adamw.cu) → `make test_adamw`.
+  One AdamW step; FP32 `master_params`/`m`/`v` checked bit-close (1e-5) and the
+  bf16 `params` write within one stochastic-rounding ULP.
+- [`dev/cuda/test_global_norm.cu`](../dev/cuda/test_global_norm.cu) →
+  `make test_global_norm`. Sum-of-squares across two parameter shards followed
+  by the aggregate kernel, compared to a CPU reduction.
 
-`make all` also compile-checks `train_gpt2cu` and `test_gpt2cu`.
+`make all` also compile-checks `train_gpt2cu` and `test_gpt2cu`. The aggregate
+target `make -j test-kernels` builds thirteen smoke binaries in one go:
+`test_matmul`, `test_attention`, `test_attention_gqa`, `test_layernorm`,
+`test_rmsnorm`, `test_rope`, `test_swiglu`, `test_bias`, `test_gelu`,
+`test_fused_classifier`, `test_encoder`, `test_adamw`, `test_global_norm`.
+Pass `DEVICE_ARCH=SM120` (or another target) to build them for that GPU; the
+stack each wrapper exercises then follows [gpu-targets.md](gpu-targets.md).
+The `-af` modes other than `gelu`, `swiglu` and `sd-swiglu` have no dedicated
+smoke binary — see [activations.md](activations.md#tests-and-benches).
+
+### Per-kernel pytest harness (USE_RUNPOD_FLASH)
+
+The smokes above are also driven by a `pytest` layer under `tests/kernels/`.
+Each test wraps one binary, asserts `exit==0` and `<name> smoke OK` in stdout,
+and writes `<name>.log` to the repo root for the bash harness's
+`SMOKE_VALIDATE_ONLY` replay path.
+
+Run on the attached GPU (uses whatever `DEVICE_ARCH` you've exported, default
+`SM90`):
+
+```bash
+pytest tests/kernels/ -v
+DEVICE_ARCH=SM120 pytest tests/kernels/ -v   # local Blackwell box
+```
+
+Run on a remote H100 via runpod-flash (single warm worker, builds once):
+
+```bash
+USE_RUNPOD_FLASH=1 pytest tests/kernels/ -v
+```
+
+The flash backend lives in [`tests/runners/flash.py`](../tests/runners/flash.py)
+and uses one `Endpoint(gpu=GpuGroup.ADA_80_PRO, workers=1, idle_timeout=600)`.
+First call ships a tar.gz of the source tree (~few MB; data and `.bin` files
+are excluded), runs `make -j test-kernels` on the worker, then re-uses the
+warm container for subsequent test executions. The worker idle-scales down ~10
+minutes after the last test.
+
+A thin convenience wrapper [`scripts/validate_kernels.sh`](../scripts/validate_kernels.sh)
+runs `pytest tests/kernels --junitxml=.pytest_junit.xml` for CI. Pass
+`USE_RUNPOD_FLASH=1` through the environment to dispatch remotely. Pass
+`--parity` to switch to the parity tier described below.
+
+### Per-kernel parity (tests/parity/)
+
+The parity tier complements the CPU-reference smoke with a stronger check:
+each TK kernel is run side-by-side against an **independent authoritative
+implementation** of the same op, on the same H100, with identical bf16
+inputs. This catches regressions where the TK kernel and a hand-written CPU
+reference happen to drift in the same direction (e.g. a shared off-by-one
+indexing convention).
+
+Two test families:
+
+- **Family A (llm.c parity)** — for kernels ported directly from llm.c
+  (`/mnt/disk2/home/adam/dev/open-source/llm.c`). Two probe binaries are
+  built per kernel (`probe_<name>_ref` and `probe_<name>_tk`) — each
+  consumes the same `.npy` inputs and writes its outputs to its own subdir.
+  The pytest layer diffs them. Currently implemented: `layernorm`, `gelu`,
+  `encoder`, `global_norm`. (Pending: `matmul` — needs cuBLASLt init in
+  the ref probe; `attention`, `attention_backward`, `adamw`, and
+  `fused_classifier` — straightforward extensions of the same probe pattern.)
+- **Family B (PyTorch parity)** — for kernels with no llm.c counterpart
+  (Llama-3-specific). One TK probe binary; the reference is computed in
+  PyTorch on the Python side. Currently implemented: `swiglu`. (Pending:
+  `rmsnorm`, `rope`, `attention_gqa`.)
+
+Inputs cross the Python/CUDA boundary as `.npy` files. Because NumPy has no
+native bf16, we carry bf16 as `uint16` raw bits — the probe binaries
+reinterpret as `__nv_bfloat16` on the device. The npy I/O is handled by a
+small vendored header at [`dev/third_party/npy/npy.h`](../dev/third_party/npy/npy.h).
+
+Three execution targets, each with the same test code:
+
+| Target | How to invoke | What it actually exercises |
+|---|---|---|
+| Local **SM120** (RTX 5090) | `scripts/validate_kernels.sh --parity --sm120` | TK fast paths fall back to plain CUDA kernels identical to llm.c's, so Family A tests pass bit-exact. Validates the harness plumbing (probe build, .npy roundtrip, max_abs_diff), not the Hopper fast paths. |
+| Local **SM90** (H100 dev box, if you have one) | `scripts/validate_kernels.sh --parity` | Real parity check — TK kernels exercise WGMMA/TMA. |
+| Remote **H100** via runpod-flash | `USE_RUNPOD_FLASH=1 scripts/validate_kernels.sh --parity` | Same as local SM90 but via the flash worker. **The authoritative gate.** |
+
+Equivalent raw-pytest invocations:
+
+```bash
+DEVICE_ARCH=SM120 pytest tests/parity/ -v
+USE_RUNPOD_FLASH=1 pytest tests/parity/ -v -s   # -s shows live flash progress
+```
+
+#### Flash setup and smoke test
+
+Configure runpod-flash auth one of two ways:
+
+```bash
+export RUNPOD_API_KEY=<your_key>     # env var
+flash login                          # or browser OAuth — writes ~/.config/runpod/
+```
+
+The harness does not validate auth itself; if neither is set, the SDK will
+surface its own error. Run the smoke test below first to confirm everything's
+wired up before paying for the larger parity build.
+
+To verify flash itself works end-to-end before tying that signal to our
+build pipeline, run the standalone CUDA `1 + 1` smoke test:
+
+```bash
+python dev/flash_smoke.py
+```
+
+It takes ~1-2 min on the first call (cold start dominates), prints a
+heartbeat every 10 s while waiting, dispatches a tiny `add<<<1,1>>>` kernel
+to the same GPU group the parity tests use (`ADA_80_PRO`), and prints
+`{'sum': 2, 'gpu': 'NVIDIA H100 ...', 'step': 'ok'}` on success. If this
+fails, the parity tests can't possibly work — fix the underlying flash
+issue first.
+
+#### Live progress while waiting
+
+The `_remote()` await is opaque to us (the SDK could be cold-starting,
+apt-installing, building 30+ kernels, or stuck on a network call). The
+harness emits a heartbeat to stderr every 15 s during bootstrap and every
+10 s during per-test dispatch, e.g.:
+
+```
+[flash 14:23:01] dispatching bootstrap to H100 worker. Stages on first call:
+[flash 14:23:01]   1. cold-start H100 (~30-90s)
+[flash 14:23:01]   2. apt install build-essential (~10-30s, cached on warm worker)
+[flash 14:23:01]   3. extract tarball (~1s)
+[flash 14:23:01]   4. make -j test-kernels parity-kernels (~3-8 min, 30+ nvcc binaries)
+[flash 14:23:16]   ... bootstrap still waiting (15s elapsed)
+[flash 14:23:31]   ... bootstrap still waiting (30s elapsed)
+[flash 14:25:42] bootstrap returned in 161.3s, build_rc=0
+[flash 14:25:42] dispatching probe_layernorm_ref /tmp/.../iodir_0...
+[flash 14:25:51]   probe_layernorm_ref returned in 8.9s (exit=0)
+```
+
+Run with `pytest -s` (or `scripts/validate_kernels.sh --parity`) to see
+those lines live.
+
+The **authoritative gate** is the H100 dispatch:
+
+```bash
+USE_RUNPOD_FLASH=1 pytest tests/parity/ -v
+```
+
+The flash backend ([`tests/runners/flash.py`](../tests/runners/flash.py))
+bundles three sibling source trees — `llm.kittens`, `../ThunderKittens`,
+`../llm.c` — into one ~2 MB tar.gz, ships it once on session start, runs
+`make -j test-kernels parity-kernels` on the H100 worker, then re-uses the
+warm container for each probe call. Per-test `.npy` inputs are tarred into
+the call payload; outputs come back the same way. The Endpoint declares
+`dependencies=["torch", "numpy"]` and
+`system_dependencies=["build-essential", "libcublas-dev"]`.
+
+To run only the parity tier from CI:
+
+```bash
+scripts/validate_kernels.sh --parity                    # local
+USE_RUNPOD_FLASH=1 scripts/validate_kernels.sh --parity # remote H100
+```
 
 `test_matmul` exercises three default forward shapes, the opt-in forward
 bias+GELU epilogue, plus the two dWeight cases:
@@ -3088,8 +4325,9 @@ runs both `PROFILE_GELU_FUSIONS="0 1"` unless overridden. `goal-complete`
 always forces/requires both `profile_ge0` and `profile_ge1` evidence, even if a
 standalone `profile` debug run narrows `PROFILE_GELU_FUSIONS`.
 
+
 ================================================================================
-## 12. docs/porting-notes.md
+## 15. docs/porting-notes.md
 ================================================================================
 
 # Porting notes (llm.c → llm.kittens)
@@ -3131,7 +4369,7 @@ companion to those.
 | Build | nvcc + cuBLAS + cuBLASLt + (optional) cuDNN | nvcc + TK headers, single binary |
 | Toolchain | `c++17`, `sm_80` and up | `c++20`, `sm_90a` only (WGMMA + TMA require it) |
 | Precision | BF16 / FP16 / FP32 | BF16 only |
-| Matmul | cuBLASLt with bias + GELU epilogue fusion | TK GEMM; default bias / GELU are separate passes; GPT-2 MLP up-projection has an opt-in finish-path bias+GELU epilogue behind `-ge 1`; forward uses `A*B^T` to match `(OC, C)` weight files |
+| Matmul | cuBLASLt with bias + GELU epilogue fusion | TK GEMM; default bias / GELU are separate passes except on SM120, where GPT-2 defaults to `-ge 1` after RTX 5090 smoke timing; GPT-2 MLP up-projection has a finish-path bias+GELU epilogue behind `-ge 1`, and pure-SM120 MLP backward fuses dGELU into the `fcproj` dInput GEMM by default with SM120-specific register-swap/dGELU approximations; forward uses `A*B^T` to match `(OC, C)` weight files |
 | Attention fwd | cuDNN flash-attn (default) or fallback CUDA | TK MHA fwd (head_dim ∈ {64, 128}) |
 | Attention bwd | cuDNN flash-attn-bwd | TK MHA bwd |
 | LayerNorm fwd | hand-written CUDA | TK layernorm (forked, dropout removed, `D` re-templated, stream param added) |
@@ -3199,9 +4437,10 @@ precisions is v2 work. See [precision.md](precision.md).
 Symptom: looking for the bias / GELU fusion that used to live in
 `matmul_forward_cublaslt`. The default v1 path still keeps this explicit: apply
 bias via `add_bias_kernel` in [`llmc/matmul.cuh`](../llmc/matmul.cuh), then apply
-GELU via [`llmc/gelu.cuh`](../llmc/gelu.cuh). The only compile-wired fused path
-today is `matmul_forward_gelu`, used by GPT-2's MLP up-projection when `-ge 1`
-is set. Keep it opt-in until H100 numerical validation and `ncu` profiling pass.
+GELU via [`llmc/gelu.cuh`](../llmc/gelu.cuh). The compile-wired fused forward
+path is `matmul_forward_gelu`, used by GPT-2's MLP up-projection when `-ge 1`
+is set. Non-SM120 builds keep it opt-in until H100 numerical validation and
+`ncu` profiling pass; SM120 defaults to it based on RTX 5090 smoke timing.
 
 ## Source pointers (most-cited llm.c lines)
 
@@ -3236,8 +4475,9 @@ with or port from verbatim:
 - `ThunderKittens/kernels/rotary/rotary.cu` — rotary kernel we wrap for
   Llama-3 (M6)
 
+
 ================================================================================
-## 13. docs/agents.md
+## 16. docs/agents.md
 ================================================================================
 
 # Agent skills
@@ -3253,7 +4493,7 @@ they do not duplicate them.
 
 | Skill | Path | Triggers on | Routes to |
 |---|---|---|---|
-| `llm-kittens-port` | [`.claude/skills/llm-kittens-port/SKILL.md`](../.claude/skills/llm-kittens-port/SKILL.md) | "implement the next milestone", "add a TK kernel wrapper", "port X from llm.c", anything that mutates `llmc/` or `train_*.cu` | [`../goal.md`](../goal.md), [architecture.md](architecture.md), [kernel-reference.md](kernel-reference.md), [porting-notes.md](porting-notes.md) |
+| `llm-kittens-port` | [`.claude/skills/llm-kittens-port/SKILL.md`](../.claude/skills/llm-kittens-port/SKILL.md) | "implement the next milestone", "add a TK kernel wrapper", "port X from llm.c", "add an activation", anything that mutates `llmc/` or `train_*.cu` | [`../goal.md`](../goal.md), [architecture.md](architecture.md), [gpu-targets.md](gpu-targets.md), [kernel-reference.md](kernel-reference.md), [activations.md](activations.md), [porting-notes.md](porting-notes.md) |
 | `validate-h100` | [`.claude/skills/validate-h100/SKILL.md`](../.claude/skills/validate-h100/SKILL.md) | "run the goal harness", "validate this milestone", "replay captured evidence", anything that drives `scripts/validate_goal_h100.sh` | [`../goal.md`](../goal.md), [validation-harness.md](validation-harness.md), [testing.md](testing.md), [cli-reference.md](cli-reference.md) |
 
 ## When to use which doc
@@ -3268,6 +4508,11 @@ If you are an LLM agent landing in this repo:
 3. **For "how do I implement <kernel>?"**, read [kernel-reference.md](kernel-reference.md)
    for the per-kernel mapping and [porting-notes.md](porting-notes.md) for the
    wrapper-PR checklist and common gotchas.
+   **For "which implementation runs on this GPU?"**, read
+   [gpu-targets.md](gpu-targets.md). Do not infer the stack from a wrapper's
+   name: `matmul_forward` is TK on `SM90`, plain CUDA on `SM100` / `SM103`,
+   and cuBLASLt on a default `SM120` build.
+   **For the `-af` activation modes**, read [activations.md](activations.md).
 4. **For multi-GPU / multi-node**, read [multi-gpu.md](multi-gpu.md).
    ZeRO-0/1/2/3 and the NCCL init paths are wired; ZeRO-3 uses local
    parameter shards plus all-gather into the current full compute layout.
@@ -3285,8 +4530,9 @@ If you are an LLM agent landing in this repo:
 - Skills should not be longer than a couple of pages. A long skill is a doc
   in disguise.
 
+
 ================================================================================
-## 14. doc/README.md
+## 17. doc/README.md
 ================================================================================
 
 # llm.kittens tutorial notes
@@ -3332,8 +4578,9 @@ The largest remaining technical items are:
   epilogue behind `-ge 1`.
 - H100 runtime validation and `ncu` profiling.
 
+
 ================================================================================
-## 15. doc/gemm/gemm.md
+## 18. doc/gemm/gemm.md
 ================================================================================
 
 # Porting GEMM
@@ -3437,8 +4684,9 @@ accumulation for:
 The smoke test requires an H100 to be meaningful at runtime. Compile coverage is
 included in the default `make all` path.
 
+
 ================================================================================
-## 16. doc/attention/attention.md
+## 19. doc/attention/attention.md
 ================================================================================
 
 # Porting attention
@@ -3537,8 +4785,9 @@ adapted MHA mapping for `n_q_heads`, `n_kv_heads`, and `n_rep`, keep RoPE inside
 the supported-shape tile-load path, then validate against a small PyTorch
 reference before the full Llama trainer depends on it.
 
+
 ================================================================================
-## 17. doc/norms/norms.md
+## 20. doc/norms/norms.md
 ================================================================================
 
 # Porting normalization kernels
@@ -3641,8 +4890,9 @@ Unlike LayerNorm, RMSNorm is part of M6 Llama work, so its final performance
 priority depends on runtime validation of TK GQA and the full
 `train_llama3.cu` loop.
 
+
 ================================================================================
-## 18. doc/llama3/llama3.md
+## 21. doc/llama3/llama3.md
 ================================================================================
 
 # Porting Llama-3
@@ -3783,8 +5033,87 @@ The expected order is:
 6. Run the 1B script on H100, then validate the 8B converter and multi-node
    script.
 
+
 ================================================================================
-## 19. .claude/skills/llm-kittens-port/SKILL.md
+## 22. SD-SwiGLU.md
+================================================================================
+
+# SD-SwiGLU
+
+SD-SwiGLU uses the **positive multiplier** from SD-PReLU to gate a separate up
+projection. Select it in the native llm.kittens trainer with `-af sd-swiglu`.
+
+```text
+z = W_gate x
+u = W_up x
+a = 0.30 * sigmoid(theta_a)
+b = 0.50 + softplus(theta_b)
+q = a + (1 - a) * sigmoid(b * z)
+h = q * u
+out = W_down h
+```
+
+There is no extra `z` factor in `q`. The multiplier lies in `[a, 1]`, so `h`
+preserves the sign of `u`, with `a * abs(u) <= abs(h) <= abs(u)` in real
+arithmetic. The leak is `a * u`. These bounds apply before the down projection;
+`W_down` can mix signs. The native sigmoid clamps its argument to `[-20, 20]`
+for numerical stability, and backward differentiates that clamp.
+
+Each block learns two raw scalars, `theta_a` and `theta_b`, shared by all its
+hidden channels and tokens. They reuse SD-PReLU's parameterization and depth
+initialization: `a = 0.10`, and `b = exp(0.50 * layer / (layers - 1))`, with
+`b = 1` for a single block. Both scalars receive gradients through the gate.
+The scalar tensor stores 64 slots per block for the existing 128-byte alignment;
+only its first two slots are active, and the remaining slots stay zero.
+
+The implementation uses llm.kittens' existing gated MLP width, `4C`, and three
+matrix multiplications. The gate projection has no bias; the up and down
+projections retain the trainer's existing biases. Compared with its pointwise
+SD-PReLU MLP, each block adds `4C * C` gate weights. With d36, C=1280 and the
+current GPT-2 vocabulary/position layout, that is **1,010,022,144 stored
+parameters**, versus 774,092,544 for SD-PReLU. This is a different model layout;
+an existing SD-PReLU checkpoint cannot be resumed by changing its activation
+flag.
+
+The native implementation supports forward, backward, both projection
+gradients, both scalar gradients, accumulation and recomputation levels 0–2.
+The activation has its own enum value (10); existing activation IDs and MoA's
+candidate list are preserved. `sdswiglu`, `sd_swiglu` and case variants are
+accepted by the native parser. The `train-sm120.sh` wrapper accepts
+`--activation sd-swiglu` after rebuilding its trainer.
+
+## Build and test in llm.kittens
+
+Rebuild `train_gpt2cu` with the checkout's normal CUDA/Torch build environment,
+then select `-af sd-swiglu`. A host-only capability check is:
+
+```bash
+./train_gpt2cu -e gpt2:d6 -af sd-swiglu -x 0
+```
+
+It reports `activation=sd-swiglu sd_swiglu_abi=1`. A bounded BF16 CUDA test is
+provided as a separate target:
+
+```bash
+make test_sd_swiglu PRECISION=BF16
+./test_sd_swiglu
+```
+
+The test compares native forward, both input gradients and both scalar gradients
+with independent double-precision host references. It covers signed and zero up
+values, gate bounds, saturated tails, partial blocks, accumulation and padding.
+Explicit device buffers total less than 0.4 MiB; it does not train a model.
+
+The matching parly-llm feature build uses
+`prepare-hansard-trainer.sh --sd-swiglu --padding-mask`. Its synthetic d6 tests
+passed on RTX 5090 at recomputation levels 0, 1 and 2, including both learned
+scalars, FP32 microbatch accumulation, a finite optimizer update and CPU
+checkpoint loading. Checkpoints after the update were identical across all
+three recomputation modes. Training quality and throughput are unmeasured.
+
+
+================================================================================
+## 23. .claude/skills/llm-kittens-port/SKILL.md
 ================================================================================
 
 ---
@@ -3810,6 +5139,14 @@ for unrelated repository work.
    limits, and which llm.c / TK source the wrapper is meant to mirror.
 4. [`docs/porting-notes.md`](../../../docs/porting-notes.md) — the
    wrapper-PR checklist and common-gotchas list.
+5. [`docs/gpu-targets.md`](../../../docs/gpu-targets.md) — which stack
+   (TK, cuBLASLt/cuBLAS, plain CUDA, LibTorch) backs each operator on
+   `SM90`, `SM100`, `SM103` and `SM120`. Read it before changing any
+   `#if defined(KITTENS_*)` or `LLMK_SM120_*` dispatch.
+6. [`docs/activations.md`](../../../docs/activations.md) — the `-af` MLP
+   activation modes and their parameter layout. Read it before touching
+   `llmc/activation_select.cuh`, `llmc/activations.cuh`,
+   `llmc/sd_swiglu.cuh`, or the MLP section of `train_gpt2.cu`.
 
 ## Hard rules (non-negotiable)
 
@@ -3846,6 +5183,35 @@ for unrelated repository work.
 6. Update the checkbox in [`goal.md`](../../../goal.md).
 7. Append a [`CHANGELOG.md`](../../../CHANGELOG.md) entry (what + why,
    verification performed).
+
+## How to change the kernel mix of a GPU target
+
+1. Find the operator's row in
+   [`docs/gpu-targets.md`](../../../docs/gpu-targets.md) and the
+   `#if defined(KITTENS_*)` block it names.
+2. Keep new behaviour behind an `LLMK_*` macro or a Makefile variable; do
+   not change another target's column as a side effect.
+3. Update the matrix, the per-target section and the build-variable tables
+   in `docs/gpu-targets.md`, and the build flags in
+   [`docs/build-and-run.md`](../../../docs/build-and-run.md).
+4. Append a [`CHANGELOG.md`](../../../CHANGELOG.md) entry.
+
+## How to add a GPT-2 MLP activation
+
+1. Add the enum value at the end of `ActivationType` in
+   `llmc/activation_select.cuh` — existing IDs must not change — and extend
+   `activation_type_from_string` / `activation_type_to_string`.
+2. Pointwise and weight-preserving: add the kernel pair and a case in
+   `activation_forward` / `activation_backward_inplace`. Gated or
+   parametric: handle it explicitly in the MLP branches of `gpt2_forward`
+   and `gpt2_backward_and_reduce`, size its tensor in
+   `fill_in_parameter_sizes`, initialize it, and reduce its gradient across
+   ranks.
+3. Update the `-af` usage text and error message in `train_gpt2.cu` and the
+   validation lists in `train-sm120.sh`.
+4. Add a smoke target (pattern: `dev/cuda/test_sd_swiglu.cu`).
+5. Update [`docs/activations.md`](../../../docs/activations.md) and the
+   `-af` row in [`docs/cli-reference.md`](../../../docs/cli-reference.md).
 
 ## How to add a "verbatim from llm.c" port
 
@@ -3891,8 +5257,9 @@ The most commonly referenced ones:
 - `../ThunderKittens/kernels/layernorm/layernorm.cu`
 - `../ThunderKittens/kernels/rotary/rotary.cu`
 
+
 ================================================================================
-## 20. .claude/skills/validate-h100/SKILL.md
+## 24. .claude/skills/validate-h100/SKILL.md
 ================================================================================
 
 ---
@@ -3950,7 +5317,7 @@ harness. Do not use it for editing kernels or trainer code — that is the
 
 ## Common patterns
 
-### Host-side build and metadata checks
+### Local build host (no CUDA)
 
 ```bash
 scripts/validate_goal_h100.sh host-core

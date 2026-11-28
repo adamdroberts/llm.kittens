@@ -64,6 +64,51 @@ __device__ inline float act_prelu_fwd(float x, float slope)  { return x > 0.0f ?
 __device__ inline float act_prelu_grad_input(float x, float slope) { return x > 0.0f ? 1.0f : slope; }
 __device__ inline float act_prelu_grad_slope(float x, float dout)  { return x > 0.0f ? 0.0f : x * dout; }
 
+// ----------------------------------------------------------------------------
+// SD-PReLU: Semantic-gated, Depth-tempered PReLU (the DTSG-PReLU of DTSG-PReLU.md).
+//   phi(x; a, b) = x * (a + (1 - a) * sigmoid(b * x))
+// As b->inf this approaches PReLU max(x, a*x); at a=0,b=1 it is SiLU. `a` (in
+// [0, a_max)) controls how much negative evidence survives, `b` (> b_min) how
+// sharply the gate switches. a and b are single learnable scalars per layer,
+// stored as raw params theta_a, theta_b and materialized through a bounded
+// reparameterization (so the negative branch can't go linear and b can't collapse):
+//   a = a_max * sigmoid(theta_a)            in [0, a_max)
+//   b = b_min + softplus(theta_b)           in (b_min, inf)
+__device__ inline float act_sdprelu_sigmoid(float x) {
+    // saturate: sigma(|x|>20) is already 0/1 in fp32, and this keeps b*x finite for fp16/bf16 inputs.
+    x = fmaxf(-20.0f, fminf(20.0f, x));
+    return 1.0f / (1.0f + expf(-x));
+}
+// theta -> (a, b). softplus uses the numerically stable max(t,0)+log1p(exp(-|t|)) form.
+__device__ inline void act_sdprelu_materialize(float theta_a, float theta_b, float a_max, float b_min,
+                                               float* a, float* b) {
+    *a = a_max * act_sdprelu_sigmoid(theta_a);
+    float sp = fmaxf(theta_b, 0.0f) + log1pf(expf(-fabsf(theta_b)));
+    *b = b_min + sp;
+}
+__device__ inline float act_sdprelu_fwd(float x, float a, float b) {
+    float s = act_sdprelu_sigmoid(b * x);
+    return x * (a + (1.0f - a) * s);
+}
+// d phi / d x = gate + (1-a)*b*x*s*(1-s),  gate = a + (1-a)*s
+__device__ inline float act_sdprelu_grad_input(float x, float a, float b) {
+    float s = act_sdprelu_sigmoid(b * x);
+    float gate = a + (1.0f - a) * s;
+    return gate + (1.0f - a) * b * x * s * (1.0f - s);
+}
+// per-element partials w.r.t. the materialized scalars a, b (the chain to theta is applied once, after the reduction)
+__device__ inline float act_sdprelu_dphi_da(float x, float b) {              // d phi / d a = x*(1-s)
+    float s = act_sdprelu_sigmoid(b * x);
+    return x * (1.0f - s);
+}
+__device__ inline float act_sdprelu_dphi_db(float x, float a, float b) {     // d phi / d b = (1-a)*x^2*s*(1-s)
+    float s = act_sdprelu_sigmoid(b * x);
+    return (1.0f - a) * x * x * s * (1.0f - s);
+}
+// reparameterization derivatives: d a / d theta_a = a*(1 - a/a_max);  d b / d theta_b = sigmoid(theta_b)
+__device__ inline float act_sdprelu_da_dtheta(float a, float a_max) { return a * (1.0f - a / a_max); }
+__device__ inline float act_sdprelu_db_dtheta(float theta_b)        { return act_sdprelu_sigmoid(theta_b); }
+
 __device__ inline float act_relu6_fwd(float x)      { return fminf(fmaxf(x, 0.0f), 6.0f); }
 __device__ inline float act_relu6_grad(float x)     { return (x > 0.0f && x < 6.0f) ? 1.0f : 0.0f; }
 
@@ -437,6 +482,126 @@ void act_prelu_slope_grad_accum(floatX* dslope, const floatX* inp, const floatX*
     NVTX_RANGE_FN();
     const int block_size = 256;
     act_prelu_slope_grad_accum_kernel<<<C, block_size, 0, stream>>>(dslope, inp, dout, rows_per_channel, C, accumulate);
+    cudaCheck(cudaGetLastError());
+}
+
+// ============================================================================
+// SD-PReLU kernels: phi(x) = x*(a + (1-a)*sigmoid(b*x)) with a, b two learnable
+// scalars per layer, stored raw as theta = [theta_a, theta_b] and materialized
+// in-kernel (a = a_max*sigmoid(theta_a), b = b_min+softplus(theta_b)). Buffer
+// semantics mirror the pointwise activations (read pre-act `inp`, write `out`;
+// backward reads `inp` and the incoming grad in `d_in_out`), plus a per-layer
+// (theta_a, theta_b) gradient reduced over all B*T*4C positions.
+// ============================================================================
+
+__global__ void act_sdprelu_forward_kernel(floatX* out, const floatX* inp,
+                                           const floatX* theta, float a_max, float b_min) {
+    float a, b;
+    llmk_act::act_sdprelu_materialize((float)theta[0], (float)theta[1], a_max, b_min, &a, &b);
+    int idx = (blockIdx.x * blockDim.x + threadIdx.x) * x128::size;
+    x128 packed_out;
+    x128 packed_inp = load128cs(inp + idx);
+    for (int k = 0; k < packed_inp.size; ++k) {
+        float xi = (float)packed_inp[k];
+        packed_out[k] = (floatX)llmk_act::act_sdprelu_fwd(xi, a, b);
+    }
+    store128(out + idx, packed_out);
+}
+void act_sdprelu_forward(floatX* out, const floatX* inp, const floatX* theta,
+                         float a_max, float b_min, int N, cudaStream_t stream) {
+    NVTX_RANGE_FN();
+    const int block_size = 512;
+    assert(N % (block_size * x128::size) == 0);
+    const int grid_size = CEIL_DIV(N, block_size * x128::size);
+    act_sdprelu_forward_kernel<<<grid_size, block_size, 0, stream>>>(out, inp, theta, a_max, b_min);
+    cudaCheck(cudaGetLastError());
+}
+
+__global__ void act_sdprelu_backward_input_kernel(floatX* d_in_out, const floatX* inp,
+                                                  const floatX* theta, float a_max, float b_min) {
+    float a, b;
+    llmk_act::act_sdprelu_materialize((float)theta[0], (float)theta[1], a_max, b_min, &a, &b);
+    int idx = (blockIdx.x * blockDim.x + threadIdx.x) * x128::size;
+    x128 packed_dinp;
+    x128 packed_inp  = load128cs(inp + idx);
+    x128 packed_dout = load128(d_in_out + idx);
+    for (int k = 0; k < packed_inp.size; ++k) {
+        float xi   = (float)packed_inp[k];
+        float grad = llmk_act::act_sdprelu_grad_input(xi, a, b);
+        packed_dinp[k] = (floatX)(grad * (float)packed_dout[k]);
+    }
+    store128(d_in_out + idx, packed_dinp);
+}
+void act_sdprelu_backward_input(floatX* d_in_out, const floatX* inp, const floatX* theta,
+                                float a_max, float b_min, int N, cudaStream_t stream) {
+    NVTX_RANGE_FN();
+    const int block_size = 128;
+    assert(N % (block_size * x128::size) == 0);
+    const int grid_size = CEIL_DIV(N, block_size * x128::size);
+    act_sdprelu_backward_input_kernel<<<grid_size, block_size, 0, stream>>>(d_in_out, inp, theta, a_max, b_min);
+    cudaCheck(cudaGetLastError());
+}
+
+// Grid-stride reduction of the raw scalar grads g_a = sum go*dphi/da, g_b = sum go*dphi/db
+// over all positions, accumulated (one atomic per block) into the fp32 scratch g_raw[2].
+__global__ void act_sdprelu_param_grad_reduce_kernel(float* g_raw, const floatX* inp, const floatX* dout,
+                                                     const floatX* theta, float a_max, float b_min, int n_packs) {
+    float a, b;
+    llmk_act::act_sdprelu_materialize((float)theta[0], (float)theta[1], a_max, b_min, &a, &b);
+    float la = 0.0f, lb = 0.0f;
+    for (int p = blockIdx.x * blockDim.x + threadIdx.x; p < n_packs; p += blockDim.x * gridDim.x) {
+        int idx = p * x128::size;
+        x128 xs = load128cs(inp + idx);
+        x128 gs = load128cs(dout + idx);
+        for (int k = 0; k < xs.size; ++k) {
+            float x  = (float)xs[k];
+            float go = (float)gs[k];
+            la += go * llmk_act::act_sdprelu_dphi_da(x, b);
+            lb += go * llmk_act::act_sdprelu_dphi_db(x, a, b);
+        }
+    }
+    la = blockReduce<warpReduceSum>(la, true);  // final_sync: shared mem is reused by the second reduce below
+    lb = blockReduce<warpReduceSum>(lb, true);
+    if (threadIdx.x == 0) {
+        atomicAdd(&g_raw[0], la);
+        atomicAdd(&g_raw[1], lb);
+    }
+}
+
+// Apply the reparameterization chain rule to the reduced raw grads and write/accumulate
+// the per-layer theta gradient. dtheta is a `per_layer`-wide slice whose first two
+// entries are [d/dtheta_a, d/dtheta_b]; the remaining padding entries are forced to
+// exactly zero so they stay dead (no effect on the model, the grad norm, or AdamW).
+__global__ void act_sdprelu_finalize_param_grad_kernel(floatX* dtheta, const float* g_raw,
+                                                       const floatX* theta, float a_max, float b_min,
+                                                       int accumulate, int per_layer) {
+    if (threadIdx.x != 0) return;
+    float a, b;
+    llmk_act::act_sdprelu_materialize((float)theta[0], (float)theta[1], a_max, b_min, &a, &b);
+    float ga = g_raw[0] * llmk_act::act_sdprelu_da_dtheta(a, a_max);
+    float gb = g_raw[1] * llmk_act::act_sdprelu_db_dtheta((float)theta[1]);
+    float pa = accumulate ? (float)dtheta[0] : 0.0f;
+    float pb = accumulate ? (float)dtheta[1] : 0.0f;
+    dtheta[0] = (floatX)(pa + ga);
+    dtheta[1] = (floatX)(pb + gb);
+    for (int j = 2; j < per_layer; ++j) dtheta[j] = (floatX)0.0f; // keep padding grads exactly 0
+}
+
+// Reduce the per-layer (theta_a, theta_b) gradient. `g_raw` is a caller-owned 2-float
+// fp32 scratch (zeroed here). `accumulate` matches the dweight grad-accumulation flag.
+// `per_layer` is the padded per-layer stride of dtheta (>= 2).
+void act_sdprelu_param_grad_accum(floatX* dtheta, const floatX* inp, const floatX* dout, const floatX* theta,
+                                  float a_max, float b_min, int N, int accumulate, int per_layer,
+                                  float* g_raw, cudaStream_t stream) {
+    NVTX_RANGE_FN();
+    assert(N % x128::size == 0);
+    const int n_packs = N / x128::size;
+    const int block_size = 256;
+    int grid_size = CEIL_DIV(n_packs, block_size);
+    if (grid_size > 1024) grid_size = 1024; // grid-stride cap; atomics are one-per-block
+    cudaCheck(cudaMemsetAsync(g_raw, 0, 2 * sizeof(float), stream));
+    act_sdprelu_param_grad_reduce_kernel<<<grid_size, block_size, 0, stream>>>(g_raw, inp, dout, theta, a_max, b_min, n_packs);
+    act_sdprelu_finalize_param_grad_kernel<<<1, 1, 0, stream>>>(dtheta, g_raw, theta, a_max, b_min, accumulate, per_layer);
     cudaCheck(cudaGetLastError());
 }
 

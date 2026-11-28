@@ -8,11 +8,17 @@ The principle: **TK earns its keep on tile-MMA ops** (GEMM, MHA, LayerNorm).
 Element-wise / gather-scatter / 1D-reduction kernels are kept verbatim from
 `llm.c` — TK adds nothing there.
 
-Hopper (`SM90`) uses the optimized TK H100 wrappers listed below. Blackwell
-(`SM100`, `SM103`, `SM120`) is build-supported through ThunderKittens 2.0; the
-Hopper-only GQA/RoPE wrappers use plain CUDA correctness fallbacks until
-dedicated B200/GB200 kernels are ported. SM120 additionally has a cuBLASLt GEMM
-fallback for GPT-2 and a custom warp-scope GPT MHA path.
+The implementation behind each wrapper depends on the GPU build target.
+[gpu-targets.md](gpu-targets.md) is the exact per-target matrix; in short:
+
+| Target | GEMM | GPT attention | LayerNorm forward | RoPE / GQA |
+|---|---|---|---|---|
+| `SM90` (H100) | TK `gemm_h100` | TK `attention_h100` | TK `layernorm_tk` | TK |
+| `SM100` / `SM103` | CUDA correctness kernels | CUDA correctness kernels | CUDA | CUDA |
+| `SM120` default | cuBLASLt + cuBLAS | TK `attention_sm120` | CUDA | CUDA |
+| `SM120` with `SM120_USE_CUBLASLT_GEMM=0` | TK `gemm_sm120` | TK `attention_sm120` | CUDA | CUDA |
+
+The mapping table below names the SM90 TK template for each wrapper.
 
 ## Mapping table
 
@@ -36,6 +42,10 @@ fallback for GPT-2 and a custom warp-scope GPT MHA path.
 | RoPE forward / backward (Llama-3) | [`llmc/rope.cuh`](../llmc/rope.cuh) | [`llmc/tk/rope_tk.cuh`](../llmc/tk/rope_tk.cuh) | wrap `ThunderKittens/kernels/rotary/rotary.cu`; backward = inverse rotation with `sin -> -sin` | ✅ M6 compile-wired; `test_rope` compile-ready; runtime pending |
 | GELU forward / backward-inplace | [`llmc/gelu.cuh`](../llmc/gelu.cuh) | — | `llm.c/llmc/gelu.cuh:50,59` | ✅ verbatim |
 | SwiGLU (Llama-3) | [`llmc/swiglu.cuh`](../llmc/swiglu.cuh) | — | none — new, plain CUDA elementwise fwd/bwd | ✅ M6 compile-wired; `test_swiglu` compile-ready; runtime pending |
+| GPT-2 MLP activation selector (`-af`) | [`llmc/activation_select.cuh`](../llmc/activation_select.cuh) | — | none — new; dispatches to `gelu.cuh`, `activations.cuh`, `swiglu.cuh`, `sd_swiglu.cuh` | ✅ wired into `train_gpt2.cu`; see [activations.md](activations.md) |
+| ReLU / SiLU / ReLU² / PReLU / SD-PReLU | [`llmc/activations.cuh`](../llmc/activations.cuh) | — | none — new, plain CUDA elementwise fwd/bwd | ✅ wired through `-af` |
+| GEGLU (`gelu(gate) * up`) | [`llmc/swiglu.cuh`](../llmc/swiglu.cuh) | — | none — new, plain CUDA | ✅ wired through `-af geglu` |
+| SD-SwiGLU | [`llmc/sd_swiglu.cuh`](../llmc/sd_swiglu.cuh) | — | none — new, plain CUDA | ✅ wired through `-af sd-swiglu`; `test_sd_swiglu` |
 | Cross-entropy + softmax + dlogits (fused) | [`llmc/fused_classifier.cuh`](../llmc/fused_classifier.cuh) | — | `llm.c/llmc/fused_classifier.cuh:140` | ✅ CUDA baseline; SM120 uses a two-pass 1024-thread softmax path |
 | AdamW step | [`llmc/adamw.cuh`](../llmc/adamw.cuh) | — | `llm.c/llmc/adamw.cuh:75,91` | ✅ verbatim |
 | `init_from_master` | `llmc/adamw.cuh` | — | verbatim | ✅ |
@@ -69,8 +79,12 @@ loads B as row-major `(N, K)`, matching llm.c's dense weight layout `(OC, C)`.
 bias+GELU aliases add bias and GELU in the finish path after WGMMA and can TMA
 store a pre-GELU auxiliary buffer for backward.
 
-On Blackwell builds this Hopper WGMMA wrapper is not instantiated; the C-style
-wrapper dispatches to a plain CUDA BF16 correctness kernel instead.
+This Hopper WGMMA wrapper is instantiated only for `SM90`. `SM100` and `SM103`
+dispatch to plain CUDA BF16 correctness kernels. `SM120` dispatches to
+cuBLASLt/cuBLAS by default, or to the warp-scope TK GEMM in
+[`llmc/tk/gemm_sm120.cuh`](../llmc/tk/gemm_sm120.cuh) when built with
+`SM120_USE_CUBLASLT_GEMM=0`. See [gpu-targets.md](gpu-targets.md) for the
+per-shape routing.
 
 ### Shape constraints
 
@@ -116,8 +130,14 @@ inline void matmul_backward(floatX* dinp, floatX* dweight, floatX* dbias,
                             int B, int T, int C, int OC, cudaStream_t stream,
                             bool dweight_accumulate = true,
                             floatX* dweight_accum_scratch = nullptr,
-                            size_t dweight_accum_scratch_elements = 0);
+                            size_t dweight_accum_scratch_elements = 0,
+                            floatX* pre_gelu = nullptr,
+                            bool fuse_backward_gelu = false);
 ```
+
+`pre_gelu` + `fuse_backward_gelu` request the fused dGELU dInput path; callers
+must first check `matmul_backward_gelu_fusion_supported()`, which is true only
+on `SM120`.
 
 Current status:
 
@@ -148,10 +168,11 @@ Wrap `fwd_attend_ker`, `bwd_attend_prep_ker`, and `bwd_attend_ker` from
 the local warp-scope FlashAttention-2 style implementation in
 `llmc/tk/attention_sm120.cuh`.
 
-On Blackwell builds the Hopper WGMMA/TMA attention kernels are not
-instantiated. GPT-style SM120 attention dispatches to the custom warp-scope TK
-forward path for `HS ∈ {64, 128}` and the custom TK backward path for `HS=64`;
-unsupported backward shapes fall back to the existing recompute CUDA baseline.
+The Hopper WGMMA/TMA attention kernels are instantiated only for `SM90`.
+`SM100` and `SM103` use the plain CUDA forward kernel and the recompute CUDA
+backward kernels. SM120 dispatches to the custom warp-scope TK forward and
+backward paths for `HS ∈ {64, 128}`; `HS=128` backward is numerically correct
+but slower than `HS=64` (`bwd_supports_head_dim` in `attention_sm120.cuh`).
 
 ### Constraints
 
@@ -313,8 +334,8 @@ Runtime numerical validation waits for a compatible H100 driver/runtime.
 Wrap `ThunderKittens/kernels/rotary/rotary.cu`. Backward is the same forward
 op with `(sin, -cos)` swapped — no separate kernel needed.
 
-On Blackwell builds the wrapper uses a plain CUDA RoPE fallback because the
-current TK LCSF RoPE fork is Hopper-shaped.
+On `SM100`, `SM103` and `SM120` the wrapper uses the plain CUDA
+`rope_cuda_kernel`; the TK LCSF RoPE fork is compiled only for `SM90`.
 
 `dev/cuda/test_rope.cu` adds a CPU-reference smoke harness for HS=64 and
 HS=128 forward plus inverse-rotation backward. Runtime execution waits for a
@@ -375,5 +396,41 @@ repair. The comment header in each file points to the upstream source.
 | [`llmc/logger.h`](../llmc/logger.h) | Append-only training log | |
 | [`llmc/utils.h`](../llmc/utils.h) | `fopenCheck`, `freadCheck`, `mallocCheck`, etc. | |
 
-`llmc/cublas_common.h` is a stub kept only for symbol-name compatibility — no
-cuBLAS / cuBLASLt symbol is referenced in v1.
+`llmc/cublas_common.h` is a stub kept only for symbol-name compatibility. cuBLAS
+and cuBLASLt are referenced only by `SM120` builds with
+`SM120_USE_CUBLASLT_GEMM=1` (the SM120 default), through the
+`llmk::cublaslt_sm120` namespace in [`llmc/matmul.cuh`](../llmc/matmul.cuh);
+`SM90`, `SM100` and `SM103` binaries link neither library.
+
+## GPT-2 MLP activations
+
+`train_gpt2.cu` selects its MLP nonlinearity with `-af`. All activation
+kernels are plain CUDA elementwise kernels shared by every GPU target.
+[activations.md](activations.md) documents each mode, including the
+project-specific `sd-prelu`, `sd-swiglu`, `ensemble` and `moa`.
+
+| Header | Public entry points |
+|---|---|
+| [`llmc/activation_select.cuh`](../llmc/activation_select.cuh) | `ActivationType`, `activation_type_from_string`, `activation_type_to_string`, `activation_forward`, `activation_backward_inplace`, `gated_forward`, `gated_backward`, `ensemble_forward`, `ensemble_backward_inplace`, `MOA_CANDIDATES` |
+| [`llmc/activations.cuh`](../llmc/activations.cuh) | `act_relu_*`, `act_silu_*`, `act_relu2_*`, `act_prelu_forward`, `act_prelu_backward_input`, `act_prelu_slope_grad_accum`, `act_sdprelu_forward`, `act_sdprelu_backward_input`, `act_sdprelu_param_grad_accum` |
+| [`llmc/sd_swiglu.cuh`](../llmc/sd_swiglu.cuh) | `sdswiglu_forward`, `sdswiglu_backward`, `SD_SWIGLU_ABI` |
+| [`llmc/swiglu.cuh`](../llmc/swiglu.cuh) | `swiglu_forward`, `swiglu_backward`, `geglu_forward`, `geglu_backward` |
+
+## Extension kernels not wired into a trainer
+
+These headers compile against `cuda_common.h` / `cuda_utils.cuh` but are not
+included by `train_gpt2.cu` or `train_llama3.cu`, so they are not part of any
+target's training kernel mix. Per-kernel completion status is tracked in
+[`../nfn-coverage-todo.md`](../nfn-coverage-todo.md).
+
+| Group | Files |
+|---|---|
+| Residual mixing | [`llmc/mhc.cuh`](../llmc/mhc.cuh) — Manifold-Constrained Hyper-Connection residual (`mhc_forward`, `mhc_backward`); smoke target `make test_mhc` |
+| Elementwise, losses, sampling | `llmc/activations.cuh` (the activations beyond those used by `-af`), `llmc/losses.cuh`, `llmc/sampling.cuh`, `llmc/misc_ext.cuh`, `llmc/shape_utils.cuh` |
+| Attention and position | `llmc/attention_ext.cuh`, `llmc/rope_ext.cuh`, `llmc/kv_cache.cuh`, `llmc/long_context.cuh` |
+| Normalization, embedding, convolution | `llmc/norms_ext.cuh`, `llmc/embed.cuh`, `llmc/conv.cuh` |
+| GEMM, quantization, FP8 | `llmc/gemm_ext.cuh`, `llmc/quantize.cuh`, `llmc/fp8.cuh` |
+| Routing, MoE, state-space, RL | `llmc/moe.cuh`, `llmc/routing_misc.cuh`, `llmc/ssm.cuh`, `llmc/rl.cuh` |
+| Optimizers and training infrastructure | `llmc/optimizers_ext.cuh`, `llmc/train_infra.cuh`, `llmc/train_hooks.cuh`, `llmc/distributed_ext.cuh` |
+| Vendor-library wrappers | `llmc/cublas_ext.cu` / `.cuh`, `llmc/cudnn_ext.cu` / `.cuh` |
+| ThunderKittens SM120 kernels | `llmc/tk/*_sm120.cuh` other than `attention_sm120.cuh` and `gemm_sm120.cuh`, plus `llmc/tk/tk20_ext.cuh`. `llmc/tk/elementwise_sm120.cuh` is exercised by `make bench_prelu DEVICE_ARCH=SM120`. |
