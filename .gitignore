@@ -83,3 +83,8 @@ log124M/dict_*
 dev/data/dict_*
 dev/data/dict.py
 train-dict*.sh
+
+# ---- model training outputs ----
+# Trainer output directories at the repo root (e.g. log124M/): per-run
+# DONE_* checkpoint markers, main.log, checkpoints and any other run output.
+/log*/

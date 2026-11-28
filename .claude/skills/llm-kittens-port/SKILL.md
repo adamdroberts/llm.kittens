@@ -21,6 +21,14 @@ for unrelated repository work.
    limits, and which llm.c / TK source the wrapper is meant to mirror.
 4. [`docs/porting-notes.md`](../../../docs/porting-notes.md) — the
    wrapper-PR checklist and common-gotchas list.
+5. [`docs/gpu-targets.md`](../../../docs/gpu-targets.md) — which stack
+   (TK, cuBLASLt/cuBLAS, plain CUDA, LibTorch) backs each operator on
+   `SM90`, `SM100`, `SM103` and `SM120`. Read it before changing any
+   `#if defined(KITTENS_*)` or `LLMK_SM120_*` dispatch.
+6. [`docs/activations.md`](../../../docs/activations.md) — the `-af` MLP
+   activation modes and their parameter layout. Read it before touching
+   `llmc/activation_select.cuh`, `llmc/activations.cuh`,
+   `llmc/sd_swiglu.cuh`, or the MLP section of `train_gpt2.cu`.
 
 ## Hard rules (non-negotiable)
 
@@ -57,6 +65,35 @@ for unrelated repository work.
 6. Update the checkbox in [`goal.md`](../../../goal.md).
 7. Append a [`CHANGELOG.md`](../../../CHANGELOG.md) entry (what + why,
    verification performed).
+
+## How to change the kernel mix of a GPU target
+
+1. Find the operator's row in
+   [`docs/gpu-targets.md`](../../../docs/gpu-targets.md) and the
+   `#if defined(KITTENS_*)` block it names.
+2. Keep new behaviour behind an `LLMK_*` macro or a Makefile variable; do
+   not change another target's column as a side effect.
+3. Update the matrix, the per-target section and the build-variable tables
+   in `docs/gpu-targets.md`, and the build flags in
+   [`docs/build-and-run.md`](../../../docs/build-and-run.md).
+4. Append a [`CHANGELOG.md`](../../../CHANGELOG.md) entry.
+
+## How to add a GPT-2 MLP activation
+
+1. Add the enum value at the end of `ActivationType` in
+   `llmc/activation_select.cuh` — existing IDs must not change — and extend
+   `activation_type_from_string` / `activation_type_to_string`.
+2. Pointwise and weight-preserving: add the kernel pair and a case in
+   `activation_forward` / `activation_backward_inplace`. Gated or
+   parametric: handle it explicitly in the MLP branches of `gpt2_forward`
+   and `gpt2_backward_and_reduce`, size its tensor in
+   `fill_in_parameter_sizes`, initialize it, and reduce its gradient across
+   ranks.
+3. Update the `-af` usage text and error message in `train_gpt2.cu` and the
+   validation lists in `train-sm120.sh`.
+4. Add a smoke target (pattern: `dev/cuda/test_sd_swiglu.cu`).
+5. Update [`docs/activations.md`](../../../docs/activations.md) and the
+   `-af` row in [`docs/cli-reference.md`](../../../docs/cli-reference.md).
 
 ## How to add a "verbatim from llm.c" port
 

@@ -6,6 +6,55 @@ milestone. Adds within a milestone are listed in chronological order.
 The canonical "what is done / what is left" is [`goal.md`](goal.md). The
 changelog is the diary; `goal.md` is the plan.
 
+## 2026-11-28 — Per-GPU-target kernel mix and activation documentation
+
+- Added [`docs/gpu-targets.md`](docs/gpu-targets.md): the exact kernel mix per
+  GPU build target. It gives an operator-by-operator matrix for
+  `train_gpt2cu` across `SM90`, `SM100` / `SM103`, `SM120` default
+  (cuBLASLt/cuBLAS GEMM) and `SM120` pure-TK (`SM120_USE_CUBLASLT_GEMM=0`),
+  the Llama-3 trainer matrix, the per-shape cuBLASLt-vs-cuBLAS routing for
+  GPT-2 `d12`, the TK SM120 tile-selection rules, every `SM120_*` Makefile
+  variable and mix-changing `LLMK_*` macro, and the trainer startup-table rows
+  that identify a binary's mix. Why it matters: the stack behind a wrapper
+  such as `matmul_forward` differs per target (TK, plain CUDA, or cuBLASLt),
+  and no page stated which one runs where.
+- Added [`docs/activations.md`](docs/activations.md): reference for the eleven
+  `-af` MLP activation modes of `train_gpt2cu`, with formulas, learned
+  parameters, initialization, constants, parameter-tensor layout (`fcgatew`
+  index 14, `fcpreluw` index 15), checkpoint compatibility and flag
+  interactions for the project-specific `sd-prelu`, `sd-swiglu`, `ensemble`
+  and `moa`.
+- Updated [`docs/kernel-reference.md`](docs/kernel-reference.md): per-target
+  summary table, activation rows and entry points, an "Extension kernels not
+  wired into a trainer" section covering `llmc/mhc.cuh` and the NeuralFn
+  coverage headers, the current `matmul_backward` signature, and the cuBLAS
+  linkage statement (cuBLAS/cuBLASLt are referenced by default `SM120` builds
+  only).
+- Updated [`docs/cli-reference.md`](docs/cli-reference.md) with `-af`, `-ak`,
+  the startup-table rows, `train-sm120.sh` and `sample_gpt2.py`;
+  [`docs/build-and-run.md`](docs/build-and-run.md) with the `SM120_*` build
+  variables, the SM120 cuBLAS / LibTorch prerequisites and the
+  `test_sd_swiglu`, `test_mhc` and bench targets;
+  [`docs/architecture.md`](docs/architecture.md) file map;
+  [`docs/testing.md`](docs/testing.md) smoke list; `README.md`,
+  `docs/README.md`, `docs/agents.md`, `llms.txt`.
+- Regenerated `llms-full.txt` from the current pages. The bundle now also
+  carries `docs/gpu-targets.md`, `docs/activations.md`,
+  `docs/sm120-rtx5090-baseline.md` and `SD-SwiGLU.md`.
+- Extended the `llm-kittens-port` skill (`.claude/skills/` and
+  `.agents/skills/`) with the two new pages in its reading order and
+  procedures for changing a target's kernel mix and adding an MLP activation.
+- Compatibility note recorded in the new pages: `train_llama3.cu` does not
+  call `llmk::cublaslt_sm120::init()`, so an `SM120` Llama build needs
+  `SM120_USE_CUBLASLT_GEMM=0`. This is from source inspection; no code was
+  changed and the Llama trainer was not run on SM120.
+- Verification: documentation-only change, no build or GPU run. Every
+  dispatch claim was traced to the `#if defined(KITTENS_*)` /
+  `LLMK_*` blocks in `Makefile`, `llmc/matmul.cuh`, `llmc/attention.cuh`,
+  `llmc/layernorm.cuh`, `llmc/rmsnorm.cuh`, `llmc/rope.cuh`,
+  `llmc/attention_gqa.cuh`, `llmc/activation_select.cuh` and `train_gpt2.cu`.
+  Relative markdown links in the touched pages were checked to resolve.
+
 ## 2026-05-21 — Torch-inclusive optional-stack refresh
 
 - Promoted CUDA-runtime grad-zero as the SM120 fast-trainer default while

@@ -11,7 +11,7 @@ they do not duplicate them.
 
 | Skill | Path | Triggers on | Routes to |
 |---|---|---|---|
-| `llm-kittens-port` | [`.claude/skills/llm-kittens-port/SKILL.md`](../.claude/skills/llm-kittens-port/SKILL.md) | "implement the next milestone", "add a TK kernel wrapper", "port X from llm.c", anything that mutates `llmc/` or `train_*.cu` | [`../goal.md`](../goal.md), [architecture.md](architecture.md), [kernel-reference.md](kernel-reference.md), [porting-notes.md](porting-notes.md) |
+| `llm-kittens-port` | [`.claude/skills/llm-kittens-port/SKILL.md`](../.claude/skills/llm-kittens-port/SKILL.md) | "implement the next milestone", "add a TK kernel wrapper", "port X from llm.c", "add an activation", anything that mutates `llmc/` or `train_*.cu` | [`../goal.md`](../goal.md), [architecture.md](architecture.md), [gpu-targets.md](gpu-targets.md), [kernel-reference.md](kernel-reference.md), [activations.md](activations.md), [porting-notes.md](porting-notes.md) |
 | `validate-h100` | [`.claude/skills/validate-h100/SKILL.md`](../.claude/skills/validate-h100/SKILL.md) | "run the goal harness", "validate this milestone", "replay captured evidence", anything that drives `scripts/validate_goal_h100.sh` | [`../goal.md`](../goal.md), [validation-harness.md](validation-harness.md), [testing.md](testing.md), [cli-reference.md](cli-reference.md) |
 
 ## When to use which doc
@@ -26,6 +26,11 @@ If you are an LLM agent landing in this repo:
 3. **For "how do I implement <kernel>?"**, read [kernel-reference.md](kernel-reference.md)
    for the per-kernel mapping and [porting-notes.md](porting-notes.md) for the
    wrapper-PR checklist and common gotchas.
+   **For "which implementation runs on this GPU?"**, read
+   [gpu-targets.md](gpu-targets.md). Do not infer the stack from a wrapper's
+   name: `matmul_forward` is TK on `SM90`, plain CUDA on `SM100` / `SM103`,
+   and cuBLASLt on a default `SM120` build.
+   **For the `-af` activation modes**, read [activations.md](activations.md).
 4. **For multi-GPU / multi-node**, read [multi-gpu.md](multi-gpu.md).
    ZeRO-0/1/2/3 and the NCCL init paths are wired; ZeRO-3 uses local
    parameter shards plus all-gather into the current full compute layout.

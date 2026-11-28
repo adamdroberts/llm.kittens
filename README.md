@@ -25,7 +25,10 @@ TK-backed ones.
 | How to build / run today | [`docs/build-and-run.md`](docs/build-and-run.md) |
 | Trainer / helper CLI flag reference | [`docs/cli-reference.md`](docs/cli-reference.md) |
 | H100 goal validation harness reference | [`docs/validation-harness.md`](docs/validation-harness.md) |
+| Exact kernel mix per GPU target (SM90 / SM100 / SM103 / SM120) | [`docs/gpu-targets.md`](docs/gpu-targets.md) |
 | Per-kernel mapping (TK vs verbatim from llm.c) | [`docs/kernel-reference.md`](docs/kernel-reference.md) |
+| MLP activation modes (`-af`), incl. `sd-prelu`, `sd-swiglu`, `ensemble`, `moa` | [`docs/activations.md`](docs/activations.md) |
+| RTX 5090 baseline build and timings | [`docs/sm120-rtx5090-baseline.md`](docs/sm120-rtx5090-baseline.md) |
 | BF16-only invariant and rationale | [`docs/precision.md`](docs/precision.md) |
 | ZeRO + multi-node | [`docs/multi-gpu.md`](docs/multi-gpu.md) |
 | Llama-3 (M6/M7) plan and new kernels | [`docs/llama3.md`](docs/llama3.md) |
@@ -65,13 +68,20 @@ for both projects.
 
 ## Hardware
 
-- **H100 (sm_90a)** — primary optimized target. WGMMA + TMA + 228 KB shared mem.
-- **Blackwell datacenter (sm_100a / sm_103a)** — build-supported through
-  ThunderKittens 2.0 macros. Hopper-only GEMM/MHA/GQA/RoPE paths fall back to
-  correctness CUDA kernels until B200/GB200-optimized kernels are ported.
-- **RTX 5090 (sm_120a)** — build-supported with the same fallback policy, plus
-  the `rtx5090-device` runtime probe path.
-- **A100, RTX 4090** — not supported in v1.
+`DEVICE_ARCH` picks the GPU target at build time, and with it the kernel mix:
+
+| `DEVICE_ARCH` | Hardware | GEMM | GPT attention | LayerNorm forward | Other stacks |
+|---|---|---|---|---|---|
+| `SM90` (default) | H100 (`sm_90a`) | TK (WGMMA + TMA) | TK | TK | — |
+| `SM100` / `SM103` | Datacenter Blackwell (`sm_100a` / `sm_103a`) | CUDA correctness kernels | CUDA correctness kernels | CUDA | — |
+| `SM120` | RTX 50-series (`sm_120a`) | cuBLASLt + cuBLAS (or TK with `SM120_USE_CUBLASLT_GEMM=0`) | TK (warp-scope, packed QKV) | CUDA | LibTorch C++ residual-gradient zero |
+
+Embedding, bias gradients, activations, the classifier, the gradient norm and
+AdamW are plain CUDA on every target. The operator-by-operator matrix,
+per-shape GEMM routing and build knobs are in
+[`docs/gpu-targets.md`](docs/gpu-targets.md).
+
+A100 and RTX 4090 are not supported in v1.
 
 The goal harness enforces this at runtime: `scripts/validate_goal_h100.sh
 preflight` and `cuda-runtime` target H100/sm90-class devices by default. Set
@@ -96,7 +106,16 @@ make
 
 # Or set TK_ROOT explicitly:
 make TK_ROOT=/path/to/ThunderKittens
+
+# RTX 50-series build (links cuBLAS/cuBLASLt and LibTorch by default):
+make train_gpt2cu DEVICE_ARCH=SM120
 ```
+
+The default target is `DEVICE_ARCH=SM90`. What each target links and which
+kernel stack backs each operator is in
+[`docs/gpu-targets.md`](docs/gpu-targets.md). The GPT-2 trainer's MLP
+activation is selectable with `-af` (default `gelu`); see
+[`docs/activations.md`](docs/activations.md).
 
 `make` (default) builds `test_matmul`, `train_gpt2cu`, and `test_gpt2cu`.
 `gpt2_validate` is the forward-only GPT-2 loss gate; `profile_gpt2cu` is
@@ -340,6 +359,10 @@ explanation in [`docs/architecture.md`](docs/architecture.md).
 
 ## What changed vs. llm.c
 
+The llm.kittens column describes the default `SM90` build. Other GPU targets
+swap the stack behind the same wrappers; see
+[`docs/gpu-targets.md`](docs/gpu-targets.md).
+
 | Component | llm.c | llm.kittens |
 |---|---|---|
 | Matmul | cuBLASLt (with bias + GELU epilogue fusion) | TK H100 bf16 GEMM (`A*B^T` model-weight path); default bias/GELU are separate passes, with opt-in GPT-2 MLP bias+GELU epilogue compile-wired behind `-ge 1` |
@@ -348,10 +371,11 @@ explanation in [`docs/architecture.md`](docs/architecture.md).
 | LayerNorm forward | hand-written CUDA | TK layernorm (forked, dropout removed, `D` re-templated) |
 | LayerNorm backward | hand-written CUDA | hand-written CUDA accumulator with TK warp reductions |
 | Encoder, GELU, SwiGLU, fused_classifier, AdamW, global_norm | plain CUDA | plain CUDA, **kept verbatim from llm.c** |
+| GPT-2 MLP activation | GELU | selectable with `-af`: `gelu`, `relu`, `silu`, `relu2`, `prelu`, `sd-prelu`, `sd-swiglu`, `swiglu`, `geglu`, `ensemble`, `moa` (plain CUDA) |
 | ZeRO / multi-node init | plain CUDA + NCCL | ZeRO-0/1/2/3 and NCCL init wired; ZeRO-3 parameter shards all-gather into the current full compute layout; H100/NCCL validation pending |
 | Precision | BF16 / FP16 / FP32 | BF16 only |
 | Allocator alignment | 16 bytes | 128 bytes (TMA descriptors) |
-| Build | nvcc + cuBLAS + cuBLASLt + (optional) cuDNN | nvcc + TK headers, single binary |
+| Build | nvcc + cuBLAS + cuBLASLt + (optional) cuDNN | nvcc + TK headers, single binary (`SM120` additionally links cuBLAS/cuBLASLt and LibTorch by default) |
 
 The principle: **TK earns its keep on tile-MMA ops** (GEMM, MHA, LayerNorm).
 Everywhere else, `llm.c`'s plain CUDA kernels are kept verbatim — TK adds

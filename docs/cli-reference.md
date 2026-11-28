@@ -68,7 +68,9 @@ GPT-3 descriptor variants (`gpt3:c384` … `gpt3:c12288`).
 | Flag | Default | Purpose |
 |---|---|---|
 | `-f <0\|1>` | `1` | TF32 override. |
-| `-ge <0\|1\|2>` | backend default | GELU fusion: `0` plain CUDA GELU, `1` fused MLP-up bias+GELU epilogue, `2` reserved. SM120 builds default to `1`; non-SM120 builds default to `0`. |
+| `-ge <0\|1\|2>` | backend default | GELU fusion: `0` plain CUDA GELU, `1` fused MLP-up bias+GELU epilogue, `2` reserved. SM120 builds default to `1`; non-SM120 builds default to `0`. Applies only while the active activation is `gelu`; has no effect on `SM100` / `SM103`. |
+| `-af <name>` | `gelu` | MLP activation: `gelu`, `relu`, `silu`, `relu2`, `prelu`, `sd-prelu`, `sd-swiglu`, `swiglu`, `geglu`, `ensemble`, `moa`. Case-insensitive. Changes the parameter layout for the gated and parametric modes. See [`activations.md`](activations.md). |
+| `-ak <int>` | `50` | Mixture-of-Activations probe interval in steps. Used only with `-af moa`; values below `1` are treated as `1`. |
 | `-r <0\|1\|2>` | `1` | Recompute during backward: `0` none, `1` GELU, `2` GELU+LN. |
 | `-a <0\|1>` | `0` | Overfit a single batch (debug only). |
 | `-lg <int>` | `-1` | Log GPU memory/util every `N` steps. `-1` disables. |
@@ -89,7 +91,24 @@ GPT-3 descriptor variants (`gpt3:c384` … `gpt3:c12288`).
 
 `-x 0` is a host-only dry run: parses the descriptor or `.bin` header, fills
 the parameter metadata, and runs the host-only ZeRO layout validator. CUDA is
-not initialized. The harness uses this in `gpt-dry`.
+not initialized. The harness uses this in `gpt-dry`. The dry run sizes the
+model for the chosen `-af` and prints
+`GPT dry run: activation=<name> sd_swiglu_abi=<n>`.
+
+### Startup table rows that identify the kernel mix
+
+The trainer prints these rows before training; together with the build
+command they identify the kernel mix described in
+[`gpu-targets.md`](gpu-targets.md).
+
+| Row | Values |
+|---|---|
+| `use_master_weights` | `enabled` / `disabled` |
+| `gelu_fusion` | `0` / `1` |
+| `activation` | the `-af` mode; `MoA probe interval` follows when it is `moa` |
+| `grad_zero_backend` | `CUDA runtime`, `CUDA kernel`, `Torch C++` |
+| `dresidual_zero_backend` | `CUDA runtime`, `CUDA kernel`, `Torch C++` |
+| `grad_scale_backend` | `host scalar`, `device AdamW scalar`, `precomputed device AdamW scalar` |
 
 ### Logging output
 
@@ -126,6 +145,38 @@ The Llama dry run is `-x 0` (host-only descriptor parse + ZeRO layout
 validation), used by `scripts/validate_goal_h100.sh llama-dry`. The same path
 also accepts `LLAMA_DRY_CHECKPOINT=...` for a header/payload check on a
 converted gated HF checkpoint.
+
+## `train-sm120.sh`
+
+TinyStories GPT-2 `d12` launch wrapper for an SM120 build of `train_gpt2cu`
+([`../train-sm120.sh`](../train-sm120.sh)). It exports
+`CUDA_DEVICE_MAX_CONNECTIONS=1` unless already set and runs with
+`-b 64 -t 1024 -d 524288 -r 0 -z 1 -c 0.1 -l 0.0006 -q 0.0 -u 60 -n 200 -x 20000`,
+writing to `log124M/5090_S`.
+
+| Option | Default | Purpose |
+|---|---|---|
+| `--activation <name>` | `gelu` | Forwarded as `-af`. Lower-cased and validated against the eleven modes. |
+| `--moa-interval <N>` | `50` | Forwarded as `-ak` when `--activation moa`. |
+
+Any other argument is rejected.
+
+## `sample_gpt2.py`
+
+PyTorch sampler for GPT-2 `.bin` checkpoints written by `train_gpt2cu`
+([`../sample_gpt2.py`](../sample_gpt2.py)). Reads header magic `20240326`,
+version `3` (FP32) or `5` (BF16), builds `train_gpt2.GPT`, and samples with
+`tiktoken`. It loads the standard pointwise layout only — checkpoints from the
+gated or parametric `-af` modes carry extra tensors it does not read.
+
+| Option | Default | Purpose |
+|---|---|---|
+| `--checkpoint <path>` | `log124M/dict_S/model_00001000.bin` | Model `.bin` to load |
+| `--prompt <text>` | `The military operation` | Prompt |
+| `--max_tokens <int>` | `64` | New tokens to generate |
+| `--temperature <float>` | `1.0` | Sampling temperature |
+| `--top_k <int\|None>` | `None` | Top-k cutoff |
+| `--device <cpu\|cuda\|auto>` | `auto` | Device |
 
 ## Helper scripts
 

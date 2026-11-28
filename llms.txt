@@ -5,8 +5,12 @@
 > but replacing tile-MMA kernels (GEMM, MHA, LayerNorm/RMSNorm where useful)
 > with [ThunderKittens](https://github.com/HazyResearch/ThunderKittens).
 > H100 (sm_90a) for optimized TK/model runtime evidence, BF16 only, in v1.
-> Blackwell (`sm_100a`, `sm_103a`, `sm_120a`) is build-supported with CUDA
-> correctness fallbacks for Hopper-only kernels.
+> The kernel mix is fixed at build time by `DEVICE_ARCH`: `SM90` = TK GEMM +
+> TK attention + TK LayerNorm forward; `SM100` / `SM103` = plain CUDA
+> correctness kernels; `SM120` = cuBLASLt/cuBLAS GEMM (or TK with
+> `SM120_USE_CUBLASLT_GEMM=0`) + TK packed-QKV attention + CUDA LayerNorm +
+> LibTorch residual-gradient zero. Exact matrix:
+> [docs/gpu-targets.md](docs/gpu-targets.md).
 >
 > **In-flight port.** [`goal.md`](goal.md) is the authoritative TODO. Read it
 > first before answering any "what is done / what is left" question.
@@ -41,14 +45,30 @@
   (`train_*.cu` → `llmc/*.cuh` → `llmc/tk/*.cuh`), file-by-file map,
   TMA-alignment constraint, dependency Mermaid
 - [docs/build-and-run.md](docs/build-and-run.md): toolchain, `TK_ROOT`,
-  `make` targets, env-var switches, smoke-test output
+  `make` targets, env-var switches, `SM120_*` build variables and their
+  cuBLAS / LibTorch prerequisites, smoke-test output
 - [docs/cli-reference.md](docs/cli-reference.md): full flag tables for
-  `train_gpt2cu`, `train_llama3cu`, and the dev/ helper Python scripts
+  `train_gpt2cu` (incl. `-af`, `-ak`, `-ge`, `-w`), `train_llama3cu`,
+  `train-sm120.sh`, `sample_gpt2.py`, and the dev/ helper Python scripts
 - [docs/validation-harness.md](docs/validation-harness.md): phase catalogue,
   success markers, validate-only modes, and required `goal-complete`
   thresholds for `scripts/validate_goal_h100.sh`
+- [docs/gpu-targets.md](docs/gpu-targets.md): exact kernel mix per GPU
+  target (`SM90`, `SM100`, `SM103`, `SM120` default, `SM120` pure-TK) for
+  both trainers; per-shape cuBLASLt/cuBLAS routing; TK SM120 tile selection;
+  `SM120_*` Makefile variables and `LLMK_*` macros; startup-table rows that
+  identify the mix. Answer any "which implementation runs on GPU X" question
+  from this page.
 - [docs/kernel-reference.md](docs/kernel-reference.md): per-kernel
-  mapping table, shape constraints, current vs target state
+  mapping table, shape constraints, current vs target state, GPT-2 activation
+  headers, and extension kernels not wired into a trainer
+- [docs/activations.md](docs/activations.md): the eleven `-af` MLP activation
+  modes of `train_gpt2cu`; formulas, learned parameters, initialization,
+  tensor layout (`fcgatew` index 14, `fcpreluw` index 15) and checkpoint
+  compatibility for the project-specific `sd-prelu`, `sd-swiglu`, `ensemble`
+  and `moa`
+- [docs/sm120-rtx5090-baseline.md](docs/sm120-rtx5090-baseline.md): recorded
+  RTX 5090 baseline build, defaults, validation command and timings
 - [docs/precision.md](docs/precision.md): BF16-only invariant and v2 plan
 - [docs/multi-gpu.md](docs/multi-gpu.md): ZeRO-0/1/2/3, ZeRO-3 parameter shards, NCCL init paths,
   H100-pod env vars, per-script status
@@ -64,12 +84,37 @@
 
 ## Code Highlights
 
-- [Makefile](Makefile): sm_90a, C++20, BF16 (`-DENABLE_BF16`), no cuBLAS or
-  cuDNN. `TK_ROOT` defaults to `../ThunderKittens`; NCCL can be discovered
+- [Makefile](Makefile): `DEVICE_ARCH=SM90|SM100|SM103|SM120` (default
+  `SM90`), C++20, BF16 (`-DENABLE_BF16`). No cuBLAS or cuDNN except on
+  `SM120`, which links cuBLAS/cuBLASLt (`SM120_USE_CUBLASLT_GEMM=1`) and
+  LibTorch (`SM120_USE_LIBTORCH_DRESIDUAL_ZERO=1`) by default.
+  `TK_ROOT` defaults to `../ThunderKittens`; NCCL can be discovered
   from system installs, selected with `NCCL_DIR`, or selected with an explicit
   `NCCL_INCLUDE_PATH` / `NCCL_LIB_PATH` pair.
 - [train_gpt2.cu](train_gpt2.cu): GPT-2/GPT-3 entrypoint, compile-ready;
-  runtime parity pending.
+  runtime parity pending. `-af` selects the MLP activation; 18 parameter
+  tensors, with `fcgatew` (14) and `fcpreluw` (15) zero-sized unless the mode
+  needs them.
+- [llmc/activation_select.cuh](llmc/activation_select.cuh): `ActivationType`
+  enum (IDs 0–10), name parser, pointwise/gated dispatch, fused `ensemble`
+  kernels, `MOA_CANDIDATES`, SD-PReLU constants.
+- [llmc/activations.cuh](llmc/activations.cuh): plain CUDA pointwise
+  activation kernels incl. ReLU, SiLU, ReLU², PReLU, SD-PReLU.
+- [llmc/sd_swiglu.cuh](llmc/sd_swiglu.cuh): SD-SwiGLU gated activation
+  forward/backward; `dev/cuda/test_sd_swiglu.cu` is its parity probe.
+- [llmc/mhc.cuh](llmc/mhc.cuh): Manifold-Constrained Hyper-Connection residual
+  forward/backward; `make test_mhc`; not wired into a trainer.
+- [llmc/tk/gemm_sm120.cuh](llmc/tk/gemm_sm120.cuh),
+  [llmc/tk/attention_sm120.cuh](llmc/tk/attention_sm120.cuh): SM120
+  warp-scope TK GEMM and packed-QKV attention.
+- [train-sm120.sh](train-sm120.sh): SM120 TinyStories launch wrapper with
+  `--activation` / `--moa-interval`.
+- [sample_gpt2.py](sample_gpt2.py): PyTorch sampler for GPT-2 `.bin`
+  checkpoints (standard pointwise layout).
+- [DTSG-PReLU.md](DTSG-PReLU.md), [SD-SwiGLU.md](SD-SwiGLU.md): design notes
+  behind `-af sd-prelu` and `-af sd-swiglu`.
+- [nfn-coverage-todo.md](nfn-coverage-todo.md): status of the NeuralFn
+  coverage kernels in `llmc/` that no trainer includes.
 - [dev/cuda/gpt2_validate.cu](dev/cuda/gpt2_validate.cu): forward-only GPT-2
   loss gate against `gpt2_124M_debug_state.bin`; compiles via
   `make gpt2_validate`, runtime H100 validation pending.
@@ -93,8 +138,11 @@
   checkpoint headers, and rank state headers for expected magic/version, step,
   rank, and process count; `--self-test` covers synthetic pass/fail artifact
   headers.
-- [llmc/matmul.cuh](llmc/matmul.cuh): TK-backed forward for llm.c `(OC, C)`
-  weights plus TK dInp/dWeight backward. Default bias/GELU stay separate;
+- [llmc/matmul.cuh](llmc/matmul.cuh): GEMM wrapper. On `SM90`: TK-backed
+  forward for llm.c `(OC, C)`
+  weights plus TK dInp/dWeight backward (CUDA correctness kernels on
+  `SM100`/`SM103`; `llmk::cublaslt_sm120` cuBLASLt/cuBLAS or TK
+  `gemm_sm120` on `SM120`). Default bias/GELU stay separate;
   GPT-2 MLP up-projection can opt into the compile-wired TK bias+GELU epilogue
   with `-ge 1`. Accumulated dWeight uses aligned scratch for TK `A^T*B`, then
   adds into the gradient tensor; `test_matmul` covers epilogue, overwrite, and

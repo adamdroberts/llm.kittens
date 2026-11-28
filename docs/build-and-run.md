@@ -50,6 +50,8 @@ make test_layernorm   # GPT LayerNorm fwd/fused/bwd smoke harness against CPU re
 make test_rope        # M6 RoPE fwd/bwd smoke harness against CPU reference
 make test_rmsnorm     # M6 RMSNorm fwd/fused/bwd smoke harness against CPU reference
 make test_swiglu      # M6 SwiGLU fwd/bwd smoke harness against CPU reference
+make test_sd_swiglu   # SD-SwiGLU fwd/bwd + scalar-gradient parity probe (-af sd-swiglu kernels)
+make test_mhc         # Manifold-Constrained Hyper-Connection residual fwd/bwd smoke
 make test_attention_gqa # M6 GQA + RoPE smoke harness against CPU reference
 make train_gpt2cu     # GPT-2/GPT-3 trainer compile path
 make gpt2_validate    # M2 forward-only GPT-2 loss gate against debug_state
@@ -58,6 +60,10 @@ make train_llama3cu   # M6 Llama trainer/checkpoint-resume; TK GQA fwd/supported
 
 # Separate optional target:
 make profile_gpt2cu   # M8 profiling binary compile path
+
+# SM120 benches (build with DEVICE_ARCH=SM120):
+make bench_sm120_matmul bench_sm120_cublaslt_epilogue_algos \
+     bench_sm120_attention bench_sm120_layernorm bench_sm120_runtime bench_prelu
 
 make clean            # removes binaries and build/*.o
 ```
@@ -86,7 +92,14 @@ The Makefile picks these defaults; override on the command line if needed.
 |---|---|---|
 | `TK_ROOT=` | `$(abspath ../ThunderKittens)` | ThunderKittens checkout |
 | `FORCE_NVCC_O=` | `3` | nvcc optimisation level |
-| `DEVICE_ARCH=SM90` | `SM90` | CUDA/TK architecture; supported values are `SM90`, `SM100`, `SM103`, and `SM120` |
+| `DEVICE_ARCH=SM90` | `SM90` | CUDA/TK architecture; supported values are `SM90`, `SM100`, `SM103`, and `SM120`. Decides the kernel mix — see [gpu-targets.md](gpu-targets.md) |
+| `SM120_USE_CUBLASLT_GEMM=` | `1` | SM120 only. `1` routes GEMM through cuBLASLt/cuBLAS and links `-lcublasLt -lcublas`; `0` uses the TK SM120 GEMM |
+| `SM120_FAST_TRAINER=` | `1` | SM120 only. Tuned launch geometry (`LLMK_SM120_DPREP_WARPS=3`, `LLMK_SM120_MEMORY_BLOCK_SIZE=1024`, `LLMK_SM120_LAYERNORM_BWD_BLOCKS_PER_SM=1`) |
+| `SM120_USE_LIBTORCH_DRESIDUAL_ZERO=` | `$(SM120_FAST_TRAINER)` | SM120 only. Zero the residual-gradient buffer through LibTorch C++; links LibTorch |
+| `SM120_USE_LIBTORCH_GRAD_ZERO=` | `$(SM120_USE_LIBTORCH_MEMORY)` (`0`) | SM120 only. Zero the parameter gradients through LibTorch C++ |
+| `SM120_USE_CUDA_KERNEL_GRAD_ZERO=` | `0` | SM120 only. Zero the parameter gradients with the CUDA kernel in `llmc/memory.cuh` |
+| `PYTHON_BIN=` | `python3` | Python whose `torch` install supplies LibTorch include and library paths for the SM120 LibTorch route |
+| `EXTRA_NVCC_FLAGS=` | empty | Extra `nvcc` flags, e.g. `-DLLMK_SM120_CACHE_CUBLASLT_PLANS` |
 | `NO_OMP=1` | unset | Disable OpenMP host parallelism |
 | `NO_MULTI_GPU=1` | unset | Disable NCCL even if installed |
 | `NCCL_DIR=` | unset | Enable NCCL from a custom prefix containing `include/nccl.h` and `lib*/libnccl.so` |
@@ -108,6 +121,27 @@ The Makefile hard-codes:
 
 `PRECISION=FP16` and `PRECISION=FP32` are not supported in v1. The compile
 errors out fast — see [precision.md](precision.md).
+
+### SM120 build prerequisites
+
+A default `DEVICE_ARCH=SM120` build links more than CUDA and ThunderKittens:
+
+- **cuBLAS and cuBLASLt** (`SM120_USE_CUBLASLT_GEMM=1`).
+- **LibTorch**, through an importable PyTorch in `PYTHON_BIN`
+  (`SM120_USE_LIBTORCH_DRESIDUAL_ZERO=1`). The Makefile prints
+  `→ SM120 LibTorch memory route enabled`, compiles
+  `llmc/libtorch_memory.cpp` to `build/libtorch_memory.o`, and adds an rpath
+  to the Torch libraries.
+
+To build SM120 with CUDA + ThunderKittens only:
+
+```bash
+make train_gpt2cu DEVICE_ARCH=SM120 \
+    SM120_USE_CUBLASLT_GEMM=0 SM120_FAST_TRAINER=0
+```
+
+`train_llama3cu` on SM120 must be built with `SM120_USE_CUBLASLT_GEMM=0`; see
+[gpu-targets.md](gpu-targets.md#llama-3-trainer-train_llama3cu).
 
 ## GPU sniff
 

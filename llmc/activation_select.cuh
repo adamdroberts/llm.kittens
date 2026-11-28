@@ -12,13 +12,24 @@ Lets a run choose its MLP nonlinearity (the `-af` flag in train_gpt2.cu):
 
   gated (up-proj C->4C AND gate-proj C->4C, hidden = act_g(gate)*up [4C], down-proj 4C->C):
     swiglu    silu(gate) * up                       -> swiglu.cuh (swiglu_*)
+    sd-swiglu (a+(1-a)*sigmoid(b*gate)) * up       -> sd_swiglu.cuh; gate multiplier in [a,1]
+              Uses the same two bounded, depth-initialized scalars as sd-prelu.
     geglu     gelu(gate) * up                       -> swiglu.cuh (geglu_*)
 
-  parametric (pointwise shape, but with a learnable per-channel parameter):
+  parametric (pointwise shape, but with learnable activation parameters):
     prelu     x if x>0 else a*x, a learned per hidden channel (init 0.25)
               -> activations.cuh (act_prelu_*); adds a per-layer slope weight fcpreluw.
               Excluded from MoA (not weight-preserving). Handled specially in the MLP
               (needs the slope vector + a second backward producing the slope gradient).
+    sd-prelu  Semantic-gated, Depth-tempered PReLU (DTSG-PReLU.md):
+              phi(x) = x*(a + (1-a)*sigmoid(b*x)), a smooth bridge from PReLU (b->inf)
+              to SiLU (a=0,b=1). a, b are two learnable scalars per layer, bounded via
+              a = a_max*sigmoid(theta_a), b = b_min+softplus(theta_b); b is depth-tempered
+              at init (sharper gates deeper). Reuses the fcpreluw slot, sized with a
+              128-byte-padded per-layer block, to hold [theta_a, theta_b] per layer
+              (the padding entries are unused). -> activations.cuh (act_sdprelu_*). Like prelu
+              it is parametric, excluded from MoA, and handled specially in the MLP (the
+              backward also reduces a per-layer (theta_a, theta_b) gradient).
 
   moa         Mixture of Activations: every K steps the trainer probes each
               pointwise candidate's loss on the current batch and trains with the
@@ -47,6 +58,7 @@ gate/up buffers (see gated_forward/backward).
 #include "cuda_utils.cuh"
 #include "gelu.cuh"        // gelu_forward / gelu_backward_inplace (+ inline GELU math)
 #include "activations.cuh" // act_relu_*, act_silu_*, act_relu2_*, namespace llmk_act
+#include "sd_swiglu.cuh"   // positive SD gate times up; two scalars per block
 #include "swiglu.cuh"      // swiglu_*, geglu_* gated kernels
 
 // ----------------------------------------------------------------------------
@@ -62,7 +74,27 @@ typedef enum {
     ACTIVATION_ENSEMBLE = 6, // pointwise mean(gelu, relu, silu)
     ACTIVATION_MOA      = 7, // mixture-of-activations selection mode (resolved per window)
     ACTIVATION_PRELU    = 8, // Parametric ReLU: learnable per-channel negative slope
+    ACTIVATION_SDPRELU  = 9, // Semantic-gated, Depth-tempered PReLU (DTSG-PReLU): x*(a+(1-a)*sigmoid(b*x))
+    ACTIVATION_SDSWIGLU = 10, // gated: (a+(1-a)*sigmoid(b*gate))*up, positive multiplier
 } ActivationType;
+
+// SD-PReLU hyperparameters (DTSG-PReLU.md recommended defaults). a, b are bounded
+// via a = a_max*sigmoid(theta_a) in [0, a_max), b = b_min+softplus(theta_b) in
+// (b_min, inf). theta is initialized so a0 = ALPHA_INIT, b0 = BETA_INIT, with b
+// depth-tempered across layers: b_l = BETA_INIT * exp(DEPTH_RHO * l/(L-1)).
+constexpr float SDPRELU_ALPHA_MAX  = 0.30f;
+constexpr float SDPRELU_BETA_MIN   = 0.50f;
+constexpr float SDPRELU_ALPHA_INIT = 0.10f;
+constexpr float SDPRELU_BETA_INIT  = 1.00f;
+constexpr float SDPRELU_DEPTH_RHO  = 0.50f;
+// SD-PReLU uses only 2 scalars per layer (theta_a, theta_b), but the fcpreluw tensor
+// it reuses must keep every per-layer slice 128-byte aligned (a TK requirement, and
+// needed for the vectorized AdamW per-layer stride). So each layer is padded to a
+// 128-byte block: 64 bf16 / 32 fp32 elements (64 is a multiple of both, so it is
+// 128-byte aligned for either floatX). The padding entries are unused dead params,
+// initialized to 0 and kept with exactly-zero gradients.
+constexpr int   SDPRELU_NUM_PARAMS       = 2;
+constexpr int   SDPRELU_PARAMS_PER_LAYER = 64;
 
 // The candidate set probed by MoA, in a stable order. ONLY the pointwise
 // activations that share the SAME MLP weights (up-proj fcw, down-proj fcprojw) are
@@ -77,11 +109,15 @@ static const int MOA_NUM_CANDIDATES = 4;
 
 // Gated activations need a separate gate projection (fcgatew).
 inline int activation_is_gated(ActivationType t) {
-    return (t == ACTIVATION_SWIGLU || t == ACTIVATION_GEGLU);
+    return (t == ACTIVATION_SWIGLU || t == ACTIVATION_GEGLU || t == ACTIVATION_SDSWIGLU);
 }
 inline int activation_is_moa(ActivationType t) { return t == ACTIVATION_MOA; }
 // PReLU is parametric: it needs a learnable per-channel slope weight (fcpreluw).
 inline int activation_is_prelu(ActivationType t) { return t == ACTIVATION_PRELU; }
+// SD-PReLU is parametric too: it reuses the fcpreluw tensor slot but sized L*2
+// to hold its two learnable per-layer scalars [theta_a, theta_b] (not per-channel).
+inline int activation_is_sdprelu(ActivationType t) { return t == ACTIVATION_SDPRELU; }
+inline int activation_is_sdswiglu(ActivationType t) { return t == ACTIVATION_SDSWIGLU; }
 
 // True if a configured mode needs the gate projection weight allocated. Only gated
 // standalone activations do — MoA probes only weight-preserving pointwise
@@ -92,6 +128,10 @@ inline int activation_mode_needs_gate(ActivationType t) {
 // True if a configured mode needs the PReLU slope weight allocated.
 inline int activation_mode_needs_prelu(ActivationType t) {
     return activation_is_prelu(t);
+}
+// True if a configured mode needs the SD-PReLU per-layer (theta_a, theta_b) params.
+inline int activation_mode_needs_sdprelu(ActivationType t) {
+    return activation_is_sdprelu(t) || activation_is_sdswiglu(t);
 }
 
 // Returns 1 and sets *out on success, 0 if the string is not a known activation.
@@ -114,6 +154,12 @@ inline int activation_type_from_string(const char* s, ActivationType* out) {
     else if (strcmp(buf, "ensemble") == 0) { *out = ACTIVATION_ENSEMBLE; return 1; }
     else if (strcmp(buf, "moa")      == 0) { *out = ACTIVATION_MOA;      return 1; }
     else if (strcmp(buf, "prelu")    == 0) { *out = ACTIVATION_PRELU;    return 1; }
+    else if (strcmp(buf, "sd-prelu") == 0 ||
+             strcmp(buf, "sdprelu")  == 0 ||
+             strcmp(buf, "dtsgprelu")== 0) { *out = ACTIVATION_SDPRELU;  return 1; }
+    else if (strcmp(buf, "sd-swiglu") == 0 ||
+             strcmp(buf, "sdswiglu") == 0 ||
+             strcmp(buf, "sd_swiglu") == 0) { *out = ACTIVATION_SDSWIGLU; return 1; }
     return 0;
 }
 
@@ -128,6 +174,8 @@ inline const char* activation_type_to_string(ActivationType t) {
         case ACTIVATION_ENSEMBLE: return "ensemble";
         case ACTIVATION_MOA:      return "moa";
         case ACTIVATION_PRELU:    return "prelu";
+        case ACTIVATION_SDPRELU:  return "sd-prelu";
+        case ACTIVATION_SDSWIGLU: return "sd-swiglu";
         default:                  return "unknown";
     }
 }
