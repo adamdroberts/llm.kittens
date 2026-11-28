@@ -1,5 +1,7 @@
-// Bounded CUDA parity probe for the actual positive SD-SwiGLU kernels.
-// No model, dataset, training loop or checkpoints. Device buffers: < 0.4 MiB.
+// Bounded CUDA parity probe for the SD-SwiGLU kernels (sd-prelu(gate) times up).
+// No model, dataset, training loop or checkpoints. Device buffers: about 30 MiB.
+// The largest size exceeds 1024 blocks of 256 packs, so the backward kernel runs
+// its capped-grid, grid-stride reduction as it does at training shapes.
 #include <algorithm>
 #include <cassert>
 #include <cmath>
@@ -28,7 +30,8 @@ int main() {
     cudaCheck(cudaGetDeviceProperties(&deviceProp, 0));
     cudaStream_t stream;
     cudaCheck(cudaStreamCreate(&stream));
-    constexpr int capacity = 32776, guard = 8, stride = SDPRELU_PARAMS_PER_LAYER;
+    constexpr int capacity = 2621448, guard = 8, stride = SDPRELU_PARAMS_PER_LAYER;
+    static_assert(capacity / 8 > 1024 * 256, "largest size must exceed the backward grid cap");
     const size_t bytes = (capacity + guard) * sizeof(floatX);
     floatX *z, *u, *go, *out, *dz, *du, *theta, *dtheta;
     float* raw;
@@ -36,9 +39,9 @@ int main() {
     cudaCheck(cudaMalloc((void**)&theta, stride * sizeof(floatX)));
     cudaCheck(cudaMalloc((void**)&dtheta, stride * sizeof(floatX)));
     cudaCheck(cudaMalloc((void**)&raw, 2 * sizeof(float)));
-    for (int n : {8, 2064, capacity}) {
+    for (int n : {8, 2064, 32776, capacity}) {
         std::vector<floatX> hz(n + guard), hu(n + guard), hg(n + guard), result(n + guard);
-        std::vector<double> value(n), gz(n), gu(n);
+        std::vector<double> value(n), gz(n), gu(n), gscale(n);
         for (int i = 0; i < n; ++i) {
             hz[i] = (floatX)((i % 33 - 16) / 2.f);
             hu[i] = (floatX)(((i * 13) % 37 - 18) / 4.f);
@@ -63,11 +66,13 @@ int main() {
                     const double t = b * x, s = sigmoid(clipped(t));
                     const double ds = t > -20. && t < 20. ? s * (1. - s) : 0.;
                     const double q = a + (1. - a) * s;
-                    value[i] = q * up;
-                    gz[i] = grad * up * (1. - a) * b * ds;
-                    gu[i] = grad * q;
-                    const double ca = grad * up * (1. - s) * da;
-                    const double cb = grad * up * (1. - a) * x * ds * db;
+                    const double m = x * q; // multiplier: sd-prelu(z)
+                    value[i] = m * up;
+                    gz[i] = grad * up * (q + x * (1. - a) * b * ds);
+                    gu[i] = grad * m;
+                    gscale[i] = std::abs(grad * up);
+                    const double ca = grad * up * x * (1. - s) * da;
+                    const double cb = grad * up * (1. - a) * x * x * ds * db;
                     ga += ca; gb += cb; abs_ga += std::abs(ca); abs_gb += std::abs(cb);
                 }
                 cudaCheck(cudaMemcpy(theta, ht.data(), stride * sizeof(floatX), cudaMemcpyHostToDevice));
@@ -83,12 +88,18 @@ int main() {
                     cudaCheck(cudaMemcpy(result.data(), p, (n + guard) * sizeof(floatX), cudaMemcpyDeviceToHost));
                     const auto& expected = which == 0 ? value : which == 1 ? gz : gu;
                     for (int i = 0; i < n; ++i) {
-                        close((float)result[i], expected[i], which == 0 ? "forward" : which == 1 ? "gate gradient" : "up gradient", i);
+                        // The gate gradient sums two terms of opposite sign for z < 0, so its
+                        // absolute tolerance scales with the size of the terms.
+                        close((float)result[i], expected[i], which == 0 ? "forward" : which == 1 ? "gate gradient" : "up gradient", i,
+                              which == 1 ? 2e-6 + 1e-5 * gscale[i] : 2e-6);
                         if (which == 0) {
-                            const float actual = (float)result[i], up = (float)hu[i];
-                            require(actual * up >= 0.f, "up sign preserved", i);
-                            require(std::abs(actual) <= std::abs(up), "no amplification", i);
-                            require(std::abs(actual) + .004 * std::abs(up) + 1e-6 >= a * std::abs(up), "positive leak floor", i);
+                            const float actual = (float)result[i], x = (float)hz[i], up = (float)hu[i];
+                            require(actual * x * up >= 0.f, "output has the sign of gate*up", i);
+                            require(std::abs(actual) <= std::abs(x * up) * 1.004f + 1e-6f, "multiplier bounded by |gate|", i);
+                            if (x == 0.f) require(actual == 0.f, "zero gate gives zero output", i);
+                            // a ~ 0, b ~ 1 is SwiGLU: silu(gate) * up.
+                            if (ta == -40.f && tb == -.43275213f)
+                                close(actual, (double)x * sigmoid(clipped(b * (double)x)) * up, "swiglu limit", i, 1e-5 * std::abs(x * up) + 2e-6);
                         }
                     }
                     for (int i = n; i < n + guard; ++i) require((float)result[i] == (float)(floatX)777.f, "tail guard", i);
@@ -111,5 +122,5 @@ int main() {
     for (auto p : {z, u, go, out, dz, du, theta, dtheta}) cudaCheck(cudaFree(p));
     cudaCheck(cudaFree(raw));
     cudaCheck(cudaStreamDestroy(stream));
-    puts("SD-SwiGLU CUDA parity OK: positive gate, forward, both input gradients, both scalar gradients, accumulation, padding, tails");
+    puts("SD-SwiGLU CUDA parity OK: z-factor multiplier, swiglu limit, forward, both input gradients, both scalar gradients, accumulation, padding, tails");
 }

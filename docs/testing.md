@@ -363,12 +363,20 @@ Live today:
 - [`dev/cuda/test_swiglu.cu`](../dev/cuda/test_swiglu.cu) →
   `make test_swiglu`. It covers SwiGLU forward, `dgate`, and `dup` against an
   independent CPU reference.
-- [`dev/cuda/test_sd_swiglu.cu`](../dev/cuda/test_sd_swiglu.cu) →
-  `make test_sd_swiglu`. It covers the SD-SwiGLU kernels behind
-  `-af sd-swiglu`: forward, `dgate`, `dup`, and both learned-scalar gradients
+- [`dev/cuda/test_sd_glu.cu`](../dev/cuda/test_sd_glu.cu) →
+  `make test_sd_glu`. It covers the SD-GLU kernels behind
+  `-af sd-glu`: forward, `dgate`, `dup`, and both learned-scalar gradients
   against double-precision host references, including signed and zero `up`
   values, gate bounds, saturated tails, partial blocks, accumulation and
   padding. Not part of `test-kernels`; build it explicitly.
+- [`dev/cuda/test_sd_swiglu.cu`](../dev/cuda/test_sd_swiglu.cu) →
+  `make test_sd_swiglu`. It covers the SD-SwiGLU kernels behind
+  `-af sd-swiglu`: forward, `dgate`, `dup`, and both learned-scalar gradients
+  against double-precision host references, including the sign and magnitude
+  of the `z`-factor multiplier, the SwiGLU limit, saturated tails, partial
+  blocks, accumulation and padding, and one buffer above the backward
+  kernel's 1024-block grid cap. Not part of `test-kernels`; build it
+  explicitly.
 - [`dev/cuda/test_mhc.cu`](../dev/cuda/test_mhc.cu) → `make test_mhc`.
   It covers the Manifold-Constrained Hyper-Connection residual in
   `llmc/mhc.cuh`: forward, `d_residual`, `d_delta`, and `d_beta_logit` against
@@ -395,7 +403,7 @@ target `make -j test-kernels` builds thirteen smoke binaries in one go:
 `test_fused_classifier`, `test_encoder`, `test_adamw`, `test_global_norm`.
 Pass `DEVICE_ARCH=SM120` (or another target) to build them for that GPU; the
 stack each wrapper exercises then follows [gpu-targets.md](gpu-targets.md).
-The `-af` modes other than `gelu`, `swiglu` and `sd-swiglu` have no dedicated
+The `-af` modes other than `gelu`, `swiglu`, `sd-glu` and `sd-swiglu` have no dedicated
 smoke binary — see [activations.md](activations.md#tests-and-benches).
 
 ### Per-kernel pytest harness (USE_RUNPOD_FLASH)

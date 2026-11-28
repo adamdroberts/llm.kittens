@@ -4,9 +4,9 @@ set -euo pipefail
 export CUDA_DEVICE_MAX_CONNECTIONS="${CUDA_DEVICE_MAX_CONNECTIONS:-1}"
 
 # Optional MLP activation selector, forwarded to train_gpt2cu.
-#   --activation gelu|relu|silu|relu2|prelu|sd-prelu|sd-swiglu|swiglu|geglu|ensemble|moa   (default: gelu)
+#   --activation gelu|relu|silu|relu2|prelu|sd-prelu|sd-glu|sd-swiglu|swiglu|geglu|ensemble|moa   (default: gelu)
 #   --moa-interval N   (default: 50; only used with --activation moa)
-# swiglu/geglu/sd-swiglu are gated (larger model); ensemble = mean(gelu,relu,silu);
+# swiglu/geglu/sd-glu/sd-swiglu are gated (larger model); ensemble = mean(gelu,relu,silu);
 # moa = Mixture of Activations (probe gelu/relu/silu/relu2 every N steps, train the best;
 #       weight-preserving, so same model size/speed as a pointwise run).
 ACTIVATION="gelu"
@@ -17,14 +17,14 @@ while [[ $# -gt 0 ]]; do
     --activation=*) ACTIVATION="${1#*=}"; shift ;;
     --moa-interval) MOA_INTERVAL="$2"; shift 2 ;;
     --moa-interval=*) MOA_INTERVAL="${1#*=}"; shift ;;
-    *) echo "Unknown arg: $1 (use --activation gelu|relu|silu|relu2|prelu|sd-prelu|sd-swiglu|swiglu|geglu|ensemble|moa [--moa-interval N])" >&2; exit 1 ;;
+    *) echo "Unknown arg: $1 (use --activation gelu|relu|silu|relu2|prelu|sd-prelu|sd-glu|sd-swiglu|swiglu|geglu|ensemble|moa [--moa-interval N])" >&2; exit 1 ;;
   esac
 done
 # normalize case so e.g. --activation SD-PReLU works (the -af parser is case-insensitive too)
 ACTIVATION="${ACTIVATION,,}"
 case "$ACTIVATION" in
-  gelu|relu|silu|relu2|prelu|sd-prelu|sd-swiglu|swiglu|geglu|ensemble|moa) ;;
-  *) echo "Invalid --activation '$ACTIVATION' (gelu|relu|silu|relu2|prelu|sd-prelu|sd-swiglu|swiglu|geglu|ensemble|moa)" >&2; exit 1 ;;
+  gelu|relu|silu|relu2|prelu|sd-prelu|sd-glu|sd-swiglu|swiglu|geglu|ensemble|moa) ;;
+  *) echo "Invalid --activation '$ACTIVATION' (gelu|relu|silu|relu2|prelu|sd-prelu|sd-glu|sd-swiglu|swiglu|geglu|ensemble|moa)" >&2; exit 1 ;;
 esac
 ACT_ARGS=(-af "$ACTIVATION")
 if [[ "$ACTIVATION" == "moa" ]]; then ACT_ARGS+=(-ak "$MOA_INTERVAL"); fi

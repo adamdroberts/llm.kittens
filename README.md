@@ -27,7 +27,7 @@ TK-backed ones.
 | H100 goal validation harness reference | [`docs/validation-harness.md`](docs/validation-harness.md) |
 | Exact kernel mix per GPU target (SM90 / SM100 / SM103 / SM120) | [`docs/gpu-targets.md`](docs/gpu-targets.md) |
 | Per-kernel mapping (TK vs verbatim from llm.c) | [`docs/kernel-reference.md`](docs/kernel-reference.md) |
-| MLP activation modes (`-af`), incl. `sd-prelu`, `sd-swiglu`, `ensemble`, `moa` | [`docs/activations.md`](docs/activations.md) |
+| MLP activation modes (`-af`), incl. `sd-prelu`, `sd-glu`, `sd-swiglu`, `ensemble`, `moa` | [`docs/activations.md`](docs/activations.md) |
 | RTX 5090 baseline build and timings | [`docs/sm120-rtx5090-baseline.md`](docs/sm120-rtx5090-baseline.md) |
 | BF16-only invariant and rationale | [`docs/precision.md`](docs/precision.md) |
 | ZeRO + multi-node | [`docs/multi-gpu.md`](docs/multi-gpu.md) |
@@ -371,7 +371,7 @@ swap the stack behind the same wrappers; see
 | LayerNorm forward | hand-written CUDA | TK layernorm (forked, dropout removed, `D` re-templated) |
 | LayerNorm backward | hand-written CUDA | hand-written CUDA accumulator with TK warp reductions |
 | Encoder, GELU, SwiGLU, fused_classifier, AdamW, global_norm | plain CUDA | plain CUDA, **kept verbatim from llm.c** |
-| GPT-2 MLP activation | GELU | selectable with `-af`: `gelu`, `relu`, `silu`, `relu2`, `prelu`, `sd-prelu`, `sd-swiglu`, `swiglu`, `geglu`, `ensemble`, `moa` (plain CUDA) |
+| GPT-2 MLP activation | GELU | selectable with `-af`: `gelu`, `relu`, `silu`, `relu2`, `prelu`, `sd-prelu`, `sd-glu`, `sd-swiglu`, `swiglu`, `geglu`, `ensemble`, `moa` (plain CUDA) |
 | ZeRO / multi-node init | plain CUDA + NCCL | ZeRO-0/1/2/3 and NCCL init wired; ZeRO-3 parameter shards all-gather into the current full compute layout; H100/NCCL validation pending |
 | Precision | BF16 / FP16 / FP32 | BF16 only |
 | Allocator alignment | 16 bytes | 128 bytes (TMA descriptors) |

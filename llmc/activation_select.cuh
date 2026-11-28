@@ -12,8 +12,11 @@ Lets a run choose its MLP nonlinearity (the `-af` flag in train_gpt2.cu):
 
   gated (up-proj C->4C AND gate-proj C->4C, hidden = act_g(gate)*up [4C], down-proj 4C->C):
     swiglu    silu(gate) * up                       -> swiglu.cuh (swiglu_*)
-    sd-swiglu (a+(1-a)*sigmoid(b*gate)) * up       -> sd_swiglu.cuh; gate multiplier in [a,1]
-              Uses the same two bounded, depth-initialized scalars as sd-prelu.
+    sd-glu    (a+(1-a)*sigmoid(b*gate)) * up        -> sd_glu.cuh; a sigmoid GLU gate with a
+              learned floor: the multiplier stays in [a,1].
+    sd-swiglu gate*(a+(1-a)*sigmoid(b*gate)) * up   -> sd_swiglu.cuh; sd-prelu(gate) * up, which
+              is swiglu at a=0, b=1.
+              Both use the same two bounded, depth-initialized scalars as sd-prelu.
     geglu     gelu(gate) * up                       -> swiglu.cuh (geglu_*)
 
   parametric (pointwise shape, but with learnable activation parameters):
@@ -58,7 +61,8 @@ gate/up buffers (see gated_forward/backward).
 #include "cuda_utils.cuh"
 #include "gelu.cuh"        // gelu_forward / gelu_backward_inplace (+ inline GELU math)
 #include "activations.cuh" // act_relu_*, act_silu_*, act_relu2_*, namespace llmk_act
-#include "sd_swiglu.cuh"   // positive SD gate times up; two scalars per block
+#include "sd_glu.cuh"      // floored sigmoid SD gate times up; two scalars per block
+#include "sd_swiglu.cuh"   // sd-prelu(gate) times up; two scalars per block
 #include "swiglu.cuh"      // swiglu_*, geglu_* gated kernels
 
 // ----------------------------------------------------------------------------
@@ -75,7 +79,8 @@ typedef enum {
     ACTIVATION_MOA      = 7, // mixture-of-activations selection mode (resolved per window)
     ACTIVATION_PRELU    = 8, // Parametric ReLU: learnable per-channel negative slope
     ACTIVATION_SDPRELU  = 9, // Semantic-gated, Depth-tempered PReLU (DTSG-PReLU): x*(a+(1-a)*sigmoid(b*x))
-    ACTIVATION_SDSWIGLU = 10, // gated: (a+(1-a)*sigmoid(b*gate))*up, positive multiplier
+    ACTIVATION_SDGLU    = 10, // gated: (a+(1-a)*sigmoid(b*gate))*up, multiplier in [a,1]
+    ACTIVATION_SDSWIGLU = 11, // gated: gate*(a+(1-a)*sigmoid(b*gate))*up, sd-prelu(gate)*up
 } ActivationType;
 
 // SD-PReLU hyperparameters (DTSG-PReLU.md recommended defaults). a, b are bounded
@@ -109,7 +114,8 @@ static const int MOA_NUM_CANDIDATES = 4;
 
 // Gated activations need a separate gate projection (fcgatew).
 inline int activation_is_gated(ActivationType t) {
-    return (t == ACTIVATION_SWIGLU || t == ACTIVATION_GEGLU || t == ACTIVATION_SDSWIGLU);
+    return (t == ACTIVATION_SWIGLU || t == ACTIVATION_GEGLU ||
+            t == ACTIVATION_SDGLU || t == ACTIVATION_SDSWIGLU);
 }
 inline int activation_is_moa(ActivationType t) { return t == ACTIVATION_MOA; }
 // PReLU is parametric: it needs a learnable per-channel slope weight (fcpreluw).
@@ -117,7 +123,12 @@ inline int activation_is_prelu(ActivationType t) { return t == ACTIVATION_PRELU;
 // SD-PReLU is parametric too: it reuses the fcpreluw tensor slot but sized L*2
 // to hold its two learnable per-layer scalars [theta_a, theta_b] (not per-channel).
 inline int activation_is_sdprelu(ActivationType t) { return t == ACTIVATION_SDPRELU; }
+inline int activation_is_sdglu(ActivationType t) { return t == ACTIVATION_SDGLU; }
 inline int activation_is_sdswiglu(ActivationType t) { return t == ACTIVATION_SDSWIGLU; }
+// The two gated modes that also use the SD-PReLU per-layer scalars (sd_gated_* below).
+inline int activation_is_sd_gated(ActivationType t) {
+    return activation_is_sdglu(t) || activation_is_sdswiglu(t);
+}
 
 // True if a configured mode needs the gate projection weight allocated. Only gated
 // standalone activations do — MoA probes only weight-preserving pointwise
@@ -131,7 +142,7 @@ inline int activation_mode_needs_prelu(ActivationType t) {
 }
 // True if a configured mode needs the SD-PReLU per-layer (theta_a, theta_b) params.
 inline int activation_mode_needs_sdprelu(ActivationType t) {
-    return activation_is_sdprelu(t) || activation_is_sdswiglu(t);
+    return activation_is_sdprelu(t) || activation_is_sd_gated(t);
 }
 
 // Returns 1 and sets *out on success, 0 if the string is not a known activation.
@@ -157,6 +168,9 @@ inline int activation_type_from_string(const char* s, ActivationType* out) {
     else if (strcmp(buf, "sd-prelu") == 0 ||
              strcmp(buf, "sdprelu")  == 0 ||
              strcmp(buf, "dtsgprelu")== 0) { *out = ACTIVATION_SDPRELU;  return 1; }
+    else if (strcmp(buf, "sd-glu")   == 0 ||
+             strcmp(buf, "sdglu")    == 0 ||
+             strcmp(buf, "sd_glu")   == 0) { *out = ACTIVATION_SDGLU;    return 1; }
     else if (strcmp(buf, "sd-swiglu") == 0 ||
              strcmp(buf, "sdswiglu") == 0 ||
              strcmp(buf, "sd_swiglu") == 0) { *out = ACTIVATION_SDSWIGLU; return 1; }
@@ -175,6 +189,7 @@ inline const char* activation_type_to_string(ActivationType t) {
         case ACTIVATION_MOA:      return "moa";
         case ACTIVATION_PRELU:    return "prelu";
         case ACTIVATION_SDPRELU:  return "sd-prelu";
+        case ACTIVATION_SDGLU:    return "sd-glu";
         case ACTIVATION_SDSWIGLU: return "sd-swiglu";
         default:                  return "unknown";
     }
@@ -308,5 +323,41 @@ inline void gated_backward(ActivationType type, floatX* dgate, floatX* dup,
         case ACTIVATION_SWIGLU: swiglu_backward(dgate, dup, dout, gate, up, N, stream); break;
         case ACTIVATION_GEGLU:  geglu_backward(dgate, dup, dout, gate, up, N, stream);  break;
         default: assert(0 && "gated_backward called with a non-gated activation"); break;
+    }
+}
+
+// ----------------------------------------------------------------------------
+// SD gated dispatchers (sd-glu, sd-swiglu). Same buffer semantics as gated_*,
+// plus the layer's [theta_a, theta_b] block and its gradient. `per_layer` is the
+// padded stride of dtheta; `g_raw` is a caller-owned 2-float fp32 scratch.
+
+inline void sd_gated_forward(ActivationType type, floatX* out, const floatX* gate,
+                             const floatX* up, const floatX* theta, int N,
+                             cudaStream_t stream) {
+    switch (type) {
+        case ACTIVATION_SDGLU:
+            sdglu_forward(out, gate, up, theta, SDPRELU_ALPHA_MAX, SDPRELU_BETA_MIN, N, stream);
+            break;
+        case ACTIVATION_SDSWIGLU:
+            sdswiglu_forward(out, gate, up, theta, SDPRELU_ALPHA_MAX, SDPRELU_BETA_MIN, N, stream);
+            break;
+        default: assert(0 && "sd_gated_forward called with a non-SD-gated activation"); break;
+    }
+}
+
+inline void sd_gated_backward(ActivationType type, floatX* dgate, floatX* dup, floatX* dtheta,
+                              const floatX* dout, const floatX* gate, const floatX* up,
+                              const floatX* theta, int N, int accumulate, int per_layer,
+                              float* g_raw, cudaStream_t stream) {
+    switch (type) {
+        case ACTIVATION_SDGLU:
+            sdglu_backward(dgate, dup, dtheta, dout, gate, up, theta, SDPRELU_ALPHA_MAX,
+                           SDPRELU_BETA_MIN, N, accumulate, per_layer, g_raw, stream);
+            break;
+        case ACTIVATION_SDSWIGLU:
+            sdswiglu_backward(dgate, dup, dtheta, dout, gate, up, theta, SDPRELU_ALPHA_MAX,
+                              SDPRELU_BETA_MIN, N, accumulate, per_layer, g_raw, stream);
+            break;
+        default: assert(0 && "sd_gated_backward called with a non-SD-gated activation"); break;
     }
 }

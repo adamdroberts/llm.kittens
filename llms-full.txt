@@ -26,9 +26,10 @@ The order is:
 19. doc/attention/attention.md
 20. doc/norms/norms.md
 21. doc/llama3/llama3.md
-22. SD-SwiGLU.md
-23. .claude/skills/llm-kittens-port/SKILL.md
-24. .claude/skills/validate-h100/SKILL.md
+22. SD-GLU.md
+23. SD-SwiGLU.md
+24. .claude/skills/llm-kittens-port/SKILL.md
+25. .claude/skills/validate-h100/SKILL.md
 
 
 ================================================================================
@@ -64,7 +65,7 @@ TK-backed ones.
 | H100 goal validation harness reference | [`docs/validation-harness.md`](docs/validation-harness.md) |
 | Exact kernel mix per GPU target (SM90 / SM100 / SM103 / SM120) | [`docs/gpu-targets.md`](docs/gpu-targets.md) |
 | Per-kernel mapping (TK vs verbatim from llm.c) | [`docs/kernel-reference.md`](docs/kernel-reference.md) |
-| MLP activation modes (`-af`), incl. `sd-prelu`, `sd-swiglu`, `ensemble`, `moa` | [`docs/activations.md`](docs/activations.md) |
+| MLP activation modes (`-af`), incl. `sd-prelu`, `sd-glu`, `sd-swiglu`, `ensemble`, `moa` | [`docs/activations.md`](docs/activations.md) |
 | RTX 5090 baseline build and timings | [`docs/sm120-rtx5090-baseline.md`](docs/sm120-rtx5090-baseline.md) |
 | BF16-only invariant and rationale | [`docs/precision.md`](docs/precision.md) |
 | ZeRO + multi-node | [`docs/multi-gpu.md`](docs/multi-gpu.md) |
@@ -408,7 +409,7 @@ swap the stack behind the same wrappers; see
 | LayerNorm forward | hand-written CUDA | TK layernorm (forked, dropout removed, `D` re-templated) |
 | LayerNorm backward | hand-written CUDA | hand-written CUDA accumulator with TK warp reductions |
 | Encoder, GELU, SwiGLU, fused_classifier, AdamW, global_norm | plain CUDA | plain CUDA, **kept verbatim from llm.c** |
-| GPT-2 MLP activation | GELU | selectable with `-af`: `gelu`, `relu`, `silu`, `relu2`, `prelu`, `sd-prelu`, `sd-swiglu`, `swiglu`, `geglu`, `ensemble`, `moa` (plain CUDA) |
+| GPT-2 MLP activation | GELU | selectable with `-af`: `gelu`, `relu`, `silu`, `relu2`, `prelu`, `sd-prelu`, `sd-glu`, `sd-swiglu`, `swiglu`, `geglu`, `ensemble`, `moa` (plain CUDA) |
 | ZeRO / multi-node init | plain CUDA + NCCL | ZeRO-0/1/2/3 and NCCL init wired; ZeRO-3 parameter shards all-gather into the current full compute layout; H100/NCCL validation pending |
 | Precision | BF16 / FP16 / FP32 | BF16 only |
 | Allocator alignment | 16 bytes | 128 bytes (TMA descriptors) |
@@ -679,6 +680,7 @@ llm.kittens/
 ├── train-sm120.sh            SM120 TinyStories launch wrapper; `--activation` / `--moa-interval`.
 ├── sample_gpt2.py            PyTorch sampler for GPT-2 `.bin` checkpoints.
 ├── DTSG-PReLU.md             Design report behind `-af sd-prelu`.
+├── SD-GLU.md                 Design note behind `-af sd-glu`.
 ├── SD-SwiGLU.md              Design note behind `-af sd-swiglu`.
 ├── nfn-coverage-todo.md      Status of the NeuralFn coverage kernels in llmc/.
 ├── train_gpt2.py             PyTorch reference / .bin exporter (verbatim).
@@ -720,7 +722,8 @@ llm.kittens/
 │   ├── swiglu.cuh            [M6 ✓ / test_swiglu compile] SwiGLU + GEGLU gated activations (plain CUDA).
 │   ├── activation_select.cuh GPT-2 `-af` selector: ActivationType, name parser, pointwise/gated dispatch, ensemble kernels, MoA candidates. docs/activations.md.
 │   ├── activations.cuh       Pointwise activation kernels incl. ReLU, SiLU, ReLU², PReLU, SD-PReLU (plain CUDA).
-│   ├── sd_swiglu.cuh         SD-SwiGLU gated activation fwd/bwd (plain CUDA).
+│   ├── sd_glu.cuh            SD-GLU gated activation fwd/bwd (plain CUDA).
+│   ├── sd_swiglu.cuh         SD-SwiGLU gated activation fwd/bwd (plain CUDA; builds on sd_glu.cuh).
 │   ├── mhc.cuh               Manifold-Constrained Hyper-Connection residual fwd/bwd (plain CUDA; not wired into a trainer).
 │   ├── memory.cuh            SM120 zero/copy candidates: CUDA kernel route and LibTorch C++ route.
 │   ├── libtorch_memory.cpp   LibTorch `from_blob` + `zero_()` bridge, built to build/libtorch_memory.o on SM120.
@@ -754,6 +757,7 @@ llm.kittens/
 │   │   ├── test_rope.cu            RoPE smoke harness (✓ compile; runtime pending).
 │   │   ├── test_rmsnorm.cu         RMSNorm smoke harness (✓ compile; runtime pending).
 │   │   ├── test_swiglu.cu          SwiGLU smoke harness (✓ compile; runtime pending).
+│   │   ├── test_sd_glu.cu          SD-GLU fwd/bwd + scalar-gradient parity probe (`make test_sd_glu`).
 │   │   ├── test_sd_swiglu.cu       SD-SwiGLU fwd/bwd + scalar-gradient parity probe (`make test_sd_swiglu`).
 │   │   ├── test_mhc.cu             MHC residual fwd/bwd smoke (`make test_mhc`).
 │   │   ├── bench_prelu.cu          PReLU forward throughput bench (`make bench_prelu DEVICE_ARCH=SM120`).
@@ -926,6 +930,7 @@ make test_layernorm   # GPT LayerNorm fwd/fused/bwd smoke harness against CPU re
 make test_rope        # M6 RoPE fwd/bwd smoke harness against CPU reference
 make test_rmsnorm     # M6 RMSNorm fwd/fused/bwd smoke harness against CPU reference
 make test_swiglu      # M6 SwiGLU fwd/bwd smoke harness against CPU reference
+make test_sd_glu      # SD-GLU fwd/bwd + scalar-gradient parity probe (-af sd-glu kernels)
 make test_sd_swiglu   # SD-SwiGLU fwd/bwd + scalar-gradient parity probe (-af sd-swiglu kernels)
 make test_mhc         # Manifold-Constrained Hyper-Connection residual fwd/bwd smoke
 make test_attention_gqa # M6 GQA + RoPE smoke harness against CPU reference
@@ -1375,7 +1380,7 @@ GPT-3 descriptor variants (`gpt3:c384` … `gpt3:c12288`).
 |---|---|---|
 | `-f <0\|1>` | `1` | TF32 override. |
 | `-ge <0\|1\|2>` | backend default | GELU fusion: `0` plain CUDA GELU, `1` fused MLP-up bias+GELU epilogue, `2` reserved. SM120 builds default to `1`; non-SM120 builds default to `0`. Applies only while the active activation is `gelu`; has no effect on `SM100` / `SM103`. |
-| `-af <name>` | `gelu` | MLP activation: `gelu`, `relu`, `silu`, `relu2`, `prelu`, `sd-prelu`, `sd-swiglu`, `swiglu`, `geglu`, `ensemble`, `moa`. Case-insensitive. Changes the parameter layout for the gated and parametric modes. See [`activations.md`](activations.md). |
+| `-af <name>` | `gelu` | MLP activation: `gelu`, `relu`, `silu`, `relu2`, `prelu`, `sd-prelu`, `sd-glu`, `sd-swiglu`, `swiglu`, `geglu`, `ensemble`, `moa`. Case-insensitive. Changes the parameter layout for the gated and parametric modes. See [`activations.md`](activations.md). |
 | `-ak <int>` | `50` | Mixture-of-Activations probe interval in steps. Used only with `-af moa`; values below `1` are treated as `1`. |
 | `-r <0\|1\|2>` | `1` | Recompute during backward: `0` none, `1` GELU, `2` GELU+LN. |
 | `-a <0\|1>` | `0` | Overfit a single batch (debug only). |
@@ -1399,7 +1404,7 @@ GPT-3 descriptor variants (`gpt3:c384` … `gpt3:c12288`).
 the parameter metadata, and runs the host-only ZeRO layout validator. CUDA is
 not initialized. The harness uses this in `gpt-dry`. The dry run sizes the
 model for the chosen `-af` and prints
-`GPT dry run: activation=<name> sd_swiglu_abi=<n>`.
+`GPT dry run: activation=<name> sd_swiglu_abi=<n> sd_glu_abi=<n>`.
 
 ### Startup table rows that identify the kernel mix
 
@@ -1462,7 +1467,7 @@ writing to `log124M/5090_S`.
 
 | Option | Default | Purpose |
 |---|---|---|
-| `--activation <name>` | `gelu` | Forwarded as `-af`. Lower-cased and validated against the eleven modes. |
+| `--activation <name>` | `gelu` | Forwarded as `-af`. Lower-cased and validated against the twelve modes. |
 | `--moa-interval <N>` | `50` | Forwarded as `-ak` when `--activation moa`. |
 
 Any other argument is rejected.
@@ -2301,9 +2306,10 @@ The mapping table below names the SM90 TK template for each wrapper.
 | RoPE forward / backward (Llama-3) | [`llmc/rope.cuh`](../llmc/rope.cuh) | [`llmc/tk/rope_tk.cuh`](../llmc/tk/rope_tk.cuh) | wrap `ThunderKittens/kernels/rotary/rotary.cu`; backward = inverse rotation with `sin -> -sin` | ✅ M6 compile-wired; `test_rope` compile-ready; runtime pending |
 | GELU forward / backward-inplace | [`llmc/gelu.cuh`](../llmc/gelu.cuh) | — | `llm.c/llmc/gelu.cuh:50,59` | ✅ verbatim |
 | SwiGLU (Llama-3) | [`llmc/swiglu.cuh`](../llmc/swiglu.cuh) | — | none — new, plain CUDA elementwise fwd/bwd | ✅ M6 compile-wired; `test_swiglu` compile-ready; runtime pending |
-| GPT-2 MLP activation selector (`-af`) | [`llmc/activation_select.cuh`](../llmc/activation_select.cuh) | — | none — new; dispatches to `gelu.cuh`, `activations.cuh`, `swiglu.cuh`, `sd_swiglu.cuh` | ✅ wired into `train_gpt2.cu`; see [activations.md](activations.md) |
+| GPT-2 MLP activation selector (`-af`) | [`llmc/activation_select.cuh`](../llmc/activation_select.cuh) | — | none — new; dispatches to `gelu.cuh`, `activations.cuh`, `swiglu.cuh`, `sd_glu.cuh`, `sd_swiglu.cuh` | ✅ wired into `train_gpt2.cu`; see [activations.md](activations.md) |
 | ReLU / SiLU / ReLU² / PReLU / SD-PReLU | [`llmc/activations.cuh`](../llmc/activations.cuh) | — | none — new, plain CUDA elementwise fwd/bwd | ✅ wired through `-af` |
 | GEGLU (`gelu(gate) * up`) | [`llmc/swiglu.cuh`](../llmc/swiglu.cuh) | — | none — new, plain CUDA | ✅ wired through `-af geglu` |
+| SD-GLU | [`llmc/sd_glu.cuh`](../llmc/sd_glu.cuh) | — | none — new, plain CUDA | ✅ wired through `-af sd-glu`; `test_sd_glu` |
 | SD-SwiGLU | [`llmc/sd_swiglu.cuh`](../llmc/sd_swiglu.cuh) | — | none — new, plain CUDA | ✅ wired through `-af sd-swiglu`; `test_sd_swiglu` |
 | Cross-entropy + softmax + dlogits (fused) | [`llmc/fused_classifier.cuh`](../llmc/fused_classifier.cuh) | — | `llm.c/llmc/fused_classifier.cuh:140` | ✅ CUDA baseline; SM120 uses a two-pass 1024-thread softmax path |
 | AdamW step | [`llmc/adamw.cuh`](../llmc/adamw.cuh) | — | `llm.c/llmc/adamw.cuh:75,91` | ✅ verbatim |
@@ -2666,12 +2672,13 @@ and cuBLASLt are referenced only by `SM120` builds with
 `train_gpt2.cu` selects its MLP nonlinearity with `-af`. All activation
 kernels are plain CUDA elementwise kernels shared by every GPU target.
 [activations.md](activations.md) documents each mode, including the
-project-specific `sd-prelu`, `sd-swiglu`, `ensemble` and `moa`.
+project-specific `sd-prelu`, `sd-glu`, `sd-swiglu`, `ensemble` and `moa`.
 
 | Header | Public entry points |
 |---|---|
 | [`llmc/activation_select.cuh`](../llmc/activation_select.cuh) | `ActivationType`, `activation_type_from_string`, `activation_type_to_string`, `activation_forward`, `activation_backward_inplace`, `gated_forward`, `gated_backward`, `ensemble_forward`, `ensemble_backward_inplace`, `MOA_CANDIDATES` |
 | [`llmc/activations.cuh`](../llmc/activations.cuh) | `act_relu_*`, `act_silu_*`, `act_relu2_*`, `act_prelu_forward`, `act_prelu_backward_input`, `act_prelu_slope_grad_accum`, `act_sdprelu_forward`, `act_sdprelu_backward_input`, `act_sdprelu_param_grad_accum` |
+| [`llmc/sd_glu.cuh`](../llmc/sd_glu.cuh) | `sdglu_forward`, `sdglu_backward`, `SD_GLU_ABI` |
 | [`llmc/sd_swiglu.cuh`](../llmc/sd_swiglu.cuh) | `sdswiglu_forward`, `sdswiglu_backward`, `SD_SWIGLU_ABI` |
 | [`llmc/swiglu.cuh`](../llmc/swiglu.cuh) | `swiglu_forward`, `swiglu_backward`, `geglu_forward`, `geglu_backward` |
 
@@ -2704,11 +2711,12 @@ target's training kernel mix. Per-kernel completion status is tracked in
 The GPT-2 / GPT-3 trainer (`train_gpt2cu`) chooses its MLP nonlinearity at
 launch with `-af <name>`. This page lists every mode, and documents in detail
 the ones that are **not standard published activations**: `sd-prelu`,
-`sd-swiglu`, `ensemble`, and `moa`.
+`sd-glu`, `sd-swiglu`, `ensemble`, and `moa`.
 
 Source of truth: [`llmc/activation_select.cuh`](../llmc/activation_select.cuh)
 (enum, parser, dispatch), [`llmc/activations.cuh`](../llmc/activations.cuh)
-(pointwise and parametric kernels), [`llmc/sd_swiglu.cuh`](../llmc/sd_swiglu.cuh),
+(pointwise and parametric kernels), [`llmc/sd_glu.cuh`](../llmc/sd_glu.cuh),
+[`llmc/sd_swiglu.cuh`](../llmc/sd_swiglu.cuh),
 [`llmc/swiglu.cuh`](../llmc/swiglu.cuh), [`llmc/gelu.cuh`](../llmc/gelu.cuh),
 and the MLP section of `gpt2_forward` / `gpt2_backward_and_reduce` in
 [`train_gpt2.cu`](../train_gpt2.cu).
@@ -2722,19 +2730,20 @@ and the MLP section of `gpt2_forward` / `gpt2_backward_and_reduce` in
 | `gelu` (default) | `ACTIVATION_GELU = 0` | pointwise | standard (tanh-approximate GELU) | none |
 | `relu` | `ACTIVATION_RELU = 1` | pointwise | standard | none |
 | `silu` | `ACTIVATION_SILU = 2` | pointwise | standard (SiLU / Swish) | none |
-| `swiglu` | `ACTIVATION_SWIGLU = 3` | gated | standard (`silu(gate) * up`) | gate projection `4C × C` |
-| `geglu` | `ACTIVATION_GEGLU = 4` | gated | standard (`gelu(gate) * up`) | gate projection `4C × C` |
-| `relu2` | `ACTIVATION_RELU2 = 5` | pointwise | standard (squared ReLU, `relu(x)^2`) | none |
+| `relu2` | `ACTIVATION_RELU2 = 3` | pointwise | standard (squared ReLU, `relu(x)^2`) | none |
+| `swiglu` | `ACTIVATION_SWIGLU = 4` | gated | standard (`silu(gate) * up`) | gate projection `4C × C` |
+| `geglu` | `ACTIVATION_GEGLU = 5` | gated | standard (`gelu(gate) * up`) | gate projection `4C × C` |
 | `ensemble` | `ACTIVATION_ENSEMBLE = 6` | pointwise | **project-specific** | none |
 | `moa` | `ACTIVATION_MOA = 7` | pointwise (mode) | **project-specific** | none |
 | `prelu` | `ACTIVATION_PRELU = 8` | parametric | standard (PReLU, per-channel slope) | slope vector `4C` |
 | `sd-prelu` | `ACTIVATION_SDPRELU = 9` | parametric | **project-specific** | 2 scalars (stored in a 64-slot block) |
-| `sd-swiglu` | `ACTIVATION_SDSWIGLU = 10` | gated + parametric | **project-specific** | gate projection `4C × C` + 2 scalars (64-slot block) |
+| `sd-glu` | `ACTIVATION_SDGLU = 10` | gated + parametric | **project-specific** | gate projection `4C × C` + 2 scalars (64-slot block) |
+| `sd-swiglu` | `ACTIVATION_SDSWIGLU = 11` | gated + parametric | **project-specific** | gate projection `4C × C` + 2 scalars (64-slot block) |
 
 The parser is case-insensitive and accepts these aliases:
 `swish` → `silu`, `relu_sq` / `relusq` → `relu2`, `sdprelu` / `dtsgprelu` →
-`sd-prelu`, `sdswiglu` / `sd_swiglu` → `sd-swiglu`. An unknown name prints the
-usage text and exits.
+`sd-prelu`, `sdglu` / `sd_glu` → `sd-glu`, `sdswiglu` / `sd_swiglu` →
+`sd-swiglu`. An unknown name prints the usage text and exits.
 
 ## The three MLP shapes
 
@@ -2753,7 +2762,7 @@ flowchart LR
         Q1 --> Q2["activation with learned fcpreluw"]
         Q2 --> Q3["fcprojw: 4C to C, bias"]
     end
-    subgraph Gated["gated: swiglu, geglu, sd-swiglu"]
+    subgraph Gated["gated: swiglu, geglu, sd-glu, sd-swiglu"]
         G0["ln2 output"] --> G1["fcw up: C to 4C, bias"]
         G0 --> G2["fcgatew gate: C to 4C, no bias"]
         G2 --> G3["gate function"]
@@ -2807,9 +2816,9 @@ Each layer stores 64 slots because every per-layer parameter slice must stay
 128-byte aligned (64 bf16 values = 128 bytes). Only slots 0 and 1 are active;
 slots 2–63 are initialized to zero and always receive a zero gradient.
 
-### `sd-swiglu` — SD-PReLU gate on a separate up projection
+### `sd-glu` — sigmoid GLU gate with a learned floor
 
-Design note: [`../SD-SwiGLU.md`](../SD-SwiGLU.md).
+Design note: [`../SD-GLU.md`](../SD-GLU.md).
 
 ```text
 z = W_gate x            (fcgatew, no bias)
@@ -2821,17 +2830,56 @@ out = W_down h + b_down (fcprojw, fcprojb)
 
 - `a` and `b` are the same two bounded, depth-initialized scalars as
   `sd-prelu`, stored in the same 64-slot block.
-- Unlike SwiGLU there is no `z` factor in the multiplier: `q` lies in
-  `[a, 1]`, so `h` keeps the sign of `u` and `a*|u| <= |h| <= |u|`.
+- The multiplier is the gate `q` alone, as in the sigmoid GLU
+  (`sigmoid(gate) * up`): there is no `z` factor. `q` lies in `[a, 1]`, so `h`
+  keeps the sign of `u` and `a*|u| <= |h| <= |u|`.
 - Both scalars receive gradients through the gate.
+- **Kernels** (plain CUDA, in `sd_glu.cuh`): `sdglu_forward`,
+  `sdglu_backward` (writes `dgate`, `dup`, and the two scalar gradients).
+- `SD_GLU_ABI = 1`.
+
+### `sd-swiglu` — SD-PReLU of the gate, times a separate up projection
+
+Design note: [`../SD-SwiGLU.md`](../SD-SwiGLU.md).
+
+```text
+z = W_gate x            (fcgatew, no bias)
+u = W_up x + b_up       (fcw, fcb)
+q = a + (1 - a) * sigmoid(b * z)
+m = z * q               (= sd-prelu(z))
+h = m * u
+out = W_down h + b_down (fcprojw, fcprojb)
+```
+
+- `a` and `b` are the same two bounded, depth-initialized scalars as
+  `sd-prelu`, stored in the same 64-slot block.
+- The multiplier is `m = z * (a + (1 - a) * sigmoid(b * z))`, the SD-PReLU
+  function of the gate pre-activation. At `a = 0, b = 1` it is `silu(z)`, so
+  the unit is SwiGLU.
+- `m` takes the sign of `z` and is unbounded, so `h` can flip the sign of `u`
+  and exceed it in magnitude; `|m| <= |z|`. `a` is the slope of `m` for very
+  negative `z` (`m ≈ a*z`).
+- Both scalars receive gradients through the multiplier.
 - **Kernels** (plain CUDA, in `sd_swiglu.cuh`): `sdswiglu_forward`,
   `sdswiglu_backward` (writes `dgate`, `dup`, and the two scalar gradients).
-- `SD_SWIGLU_ABI = 1`. A dry run prints it:
+  They build on the gate and the scalar-gradient finalizer in `sd_glu.cuh`.
+- `SD_SWIGLU_ABI = 2`. A dry run prints both ABI values:
 
   ```bash
   ./train_gpt2cu -e gpt2:d6 -af sd-swiglu -x 0
-  # ... GPT dry run: activation=sd-swiglu sd_swiglu_abi=1
+  # ... GPT dry run: activation=sd-swiglu sd_swiglu_abi=2 sd_glu_abi=1
   ```
+
+`sd-glu` and `sd-swiglu` side by side:
+
+| | `sd-glu` | `sd-swiglu` |
+|---|---|---|
+| Multiplier on `u` | `q` | `z * q` |
+| Range of the multiplier | `[a, 1]` | unbounded; sign of `z` |
+| At `a = 0, b = 1` | sigmoid GLU, `sigmoid(z) * u` | SwiGLU, `silu(z) * u` |
+| At `z = 0` | `h = (1 + a)/2 * u` | `h = 0` |
+| Sign of `h` | sign of `u` | sign of `z * u` |
+| Parameter layout | identical | identical |
 
 ### `ensemble` — mean of three activations
 
@@ -2880,9 +2928,9 @@ only for some modes and are zero-sized otherwise:
 
 | Index | Tensor | Size | Allocated for | Weight decay |
 |---|---|---|---|---|
-| 14 | `fcgatew` | `L × 4C × C` | `swiglu`, `geglu`, `sd-swiglu` | yes |
+| 14 | `fcgatew` | `L × 4C × C` | `swiglu`, `geglu`, `sd-glu`, `sd-swiglu` | yes |
 | 15 | `fcpreluw` | `L × 4C` | `prelu` (per-channel slope, init `0.25`) | no |
-| 15 | `fcpreluw` | `L × 64` | `sd-prelu`, `sd-swiglu` (`[theta_a, theta_b]` + padding) | no |
+| 15 | `fcpreluw` | `L × 64` | `sd-prelu`, `sd-glu`, `sd-swiglu` (`[theta_a, theta_b]` + padding) | no |
 
 Consequences:
 
@@ -2890,10 +2938,14 @@ Consequences:
   resuming a `.bin` requires the same `-af` that wrote it; the loader checks
   the payload size against the tensor sizes implied by `-af`.
 - Gated modes are larger models. Per layer they add `4C × C` gate weights; at
-  `d36`, `C = 1280` that is 1,010,022,144 stored parameters for `sd-swiglu`
-  versus 774,092,544 for `sd-prelu` (figures from `SD-SwiGLU.md`).
+  `d36`, `C = 1280` that is 1,010,022,144 stored parameters for `sd-glu` or
+  `sd-swiglu` versus 774,092,544 for `sd-prelu` (figures from `SD-GLU.md`).
 - A checkpoint cannot be moved between layouts by changing the flag
   (for example `sd-prelu` → `sd-swiglu`).
+- `sd-glu` and `sd-swiglu` share one layout, so the size check cannot tell
+  them apart: the loader accepts either flag for either checkpoint, but the
+  two compute different functions. Always load with the flag the checkpoint
+  was trained with.
 - `moa`, `ensemble`, `gelu`, `relu`, `silu` and `relu2` all share one layout,
   so their checkpoints are interchangeable.
 - [`sample_gpt2.py`](../sample_gpt2.py) loads the standard pointwise layout
@@ -2906,7 +2958,7 @@ Consequences:
 | `-ge` (GELU fusion) | Applies only while the active activation is `gelu`. Every other mode runs the matmul and the activation as separate kernels. |
 | `-r` (recompute) | All modes support `0`, `1`, `2`. Gated modes always recompute the gate pre-activation in backward (it is single-buffered). |
 | `-z` / multi-GPU | Gate, slope and SD scalar gradients are reduced across ranks alongside the other per-layer gradients. |
-| `-x 0` (dry run) | Validates the checkpoint payload for the chosen `-af` and prints `activation=<name> sd_swiglu_abi=<n>`. |
+| `-x 0` (dry run) | Validates the checkpoint payload for the chosen `-af` and prints `activation=<name> sd_swiglu_abi=<n> sd_glu_abi=<n>`. |
 
 ## Kernel stack per GPU target
 
@@ -2929,17 +2981,19 @@ Through the SM120 TinyStories wrapper [`../train-sm120.sh`](../train-sm120.sh):
 
 ```bash
 ./train-sm120.sh --activation sd-swiglu
+./train-sm120.sh --activation sd-glu
 ./train-sm120.sh --activation moa --moa-interval 25
 ```
 
-The wrapper lower-cases the name, validates it against the eleven modes, and
+The wrapper lower-cases the name, validates it against the twelve modes, and
 forwards `-af` (plus `-ak` for `moa`).
 
 ## Tests and benches
 
 | Target | Covers |
 |---|---|
-| `make test_sd_swiglu` → `./test_sd_swiglu` | SD-SwiGLU forward, `dgate`, `dup`, and both scalar gradients against double-precision host references: signed and zero `up`, gate bounds, saturated tails, partial blocks, accumulation, padding. Under 0.4 MiB of device memory. |
+| `make test_sd_glu` → `./test_sd_glu` | SD-GLU forward, `dgate`, `dup`, and both scalar gradients against double-precision host references: signed and zero `up`, gate bounds, saturated tails, partial blocks, accumulation, padding. Under 0.4 MiB of device memory. |
+| `make test_sd_swiglu` → `./test_sd_swiglu` | SD-SwiGLU forward, `dgate`, `dup`, and both scalar gradients against double-precision host references: sign and magnitude of the `z`-factor multiplier, the SwiGLU limit (`a ≈ 0`, `b ≈ 1`), saturated tails, partial blocks, accumulation, padding, and one size above the backward kernel's 1024-block grid cap. About 30 MiB of device memory. |
 | `make test_swiglu` → `./test_swiglu` | SwiGLU forward and backward |
 | `make test_gelu` → `./test_gelu` | GELU forward and backward |
 | `make bench_prelu DEVICE_ARCH=SM120` → `./bench_prelu` | PReLU forward throughput: the `activations.cuh` kernel against two ThunderKittens elementwise variants |
@@ -3961,12 +4015,20 @@ Live today:
 - [`dev/cuda/test_swiglu.cu`](../dev/cuda/test_swiglu.cu) →
   `make test_swiglu`. It covers SwiGLU forward, `dgate`, and `dup` against an
   independent CPU reference.
-- [`dev/cuda/test_sd_swiglu.cu`](../dev/cuda/test_sd_swiglu.cu) →
-  `make test_sd_swiglu`. It covers the SD-SwiGLU kernels behind
-  `-af sd-swiglu`: forward, `dgate`, `dup`, and both learned-scalar gradients
+- [`dev/cuda/test_sd_glu.cu`](../dev/cuda/test_sd_glu.cu) →
+  `make test_sd_glu`. It covers the SD-GLU kernels behind
+  `-af sd-glu`: forward, `dgate`, `dup`, and both learned-scalar gradients
   against double-precision host references, including signed and zero `up`
   values, gate bounds, saturated tails, partial blocks, accumulation and
   padding. Not part of `test-kernels`; build it explicitly.
+- [`dev/cuda/test_sd_swiglu.cu`](../dev/cuda/test_sd_swiglu.cu) →
+  `make test_sd_swiglu`. It covers the SD-SwiGLU kernels behind
+  `-af sd-swiglu`: forward, `dgate`, `dup`, and both learned-scalar gradients
+  against double-precision host references, including the sign and magnitude
+  of the `z`-factor multiplier, the SwiGLU limit, saturated tails, partial
+  blocks, accumulation and padding, and one buffer above the backward
+  kernel's 1024-block grid cap. Not part of `test-kernels`; build it
+  explicitly.
 - [`dev/cuda/test_mhc.cu`](../dev/cuda/test_mhc.cu) → `make test_mhc`.
   It covers the Manifold-Constrained Hyper-Connection residual in
   `llmc/mhc.cuh`: forward, `d_residual`, `d_delta`, and `d_beta_logit` against
@@ -3993,7 +4055,7 @@ target `make -j test-kernels` builds thirteen smoke binaries in one go:
 `test_fused_classifier`, `test_encoder`, `test_adamw`, `test_global_norm`.
 Pass `DEVICE_ARCH=SM120` (or another target) to build them for that GPU; the
 stack each wrapper exercises then follows [gpu-targets.md](gpu-targets.md).
-The `-af` modes other than `gelu`, `swiglu` and `sd-swiglu` have no dedicated
+The `-af` modes other than `gelu`, `swiglu`, `sd-glu` and `sd-swiglu` have no dedicated
 smoke binary — see [activations.md](activations.md#tests-and-benches).
 
 ### Per-kernel pytest harness (USE_RUNPOD_FLASH)
@@ -5035,29 +5097,33 @@ The expected order is:
 
 
 ================================================================================
-## 22. SD-SwiGLU.md
+## 22. SD-GLU.md
 ================================================================================
 
-# SD-SwiGLU
+# SD-GLU
 
-SD-SwiGLU uses the **positive multiplier** from SD-PReLU to gate a separate up
-projection. Select it in the native llm.kittens trainer with `-af sd-swiglu`.
+SD-GLU uses the **positive multiplier** from SD-PReLU to gate a separate up
+projection. Select it in the native llm.kittens trainer with `-af sd-glu`.
 
 ```text
 z = W_gate x
-u = W_up x
+u = W_up x + b_up
 a = 0.30 * sigmoid(theta_a)
 b = 0.50 + softplus(theta_b)
 q = a + (1 - a) * sigmoid(b * z)
 h = q * u
-out = W_down h
+out = W_down h + b_down
 ```
 
-There is no extra `z` factor in `q`. The multiplier lies in `[a, 1]`, so `h`
-preserves the sign of `u`, with `a * abs(u) <= abs(h) <= abs(u)` in real
-arithmetic. The leak is `a * u`. These bounds apply before the down projection;
-`W_down` can mix signs. The native sigmoid clamps its argument to `[-20, 20]`
-for numerical stability, and backward differentiates that clamp.
+The multiplier is the gate `q` alone, as in the sigmoid GLU
+(`sigmoid(gate) * up`): there is no `z` factor in it. The multiplier lies in
+`[a, 1]`, so `h` preserves the sign of `u`, with
+`a * abs(u) <= abs(h) <= abs(u)` in real arithmetic. The leak is `a * u`. These
+bounds apply before the down projection; `W_down` can mix signs. The native
+sigmoid clamps its argument to `[-20, 20]` for numerical stability, and backward
+differentiates that clamp.
+
+[SD-SwiGLU](SD-SwiGLU.md) is the sibling unit whose multiplier is `z * q`.
 
 Each block learns two raw scalars, `theta_a` and `theta_b`, shared by all its
 hidden channels and tokens. They reuse SD-PReLU's parameterization and depth
@@ -5075,12 +5141,134 @@ parameters**, versus 774,092,544 for SD-PReLU. This is a different model layout;
 an existing SD-PReLU checkpoint cannot be resumed by changing its activation
 flag.
 
+SD-GLU and SD-SwiGLU share one parameter layout, so the checkpoint size check
+cannot tell them apart. A checkpoint must be loaded with the flag it was trained
+with: an SD-GLU checkpoint loaded with `-af sd-swiglu` is accepted and computes
+a different function.
+
 The native implementation supports forward, backward, both projection
 gradients, both scalar gradients, accumulation and recomputation levels 0–2.
-The activation has its own enum value (10); existing activation IDs and MoA's
-candidate list are preserved. `sdswiglu`, `sd_swiglu` and case variants are
-accepted by the native parser. The `train-sm120.sh` wrapper accepts
-`--activation sd-swiglu` after rebuilding its trainer.
+The activation has enum value 10 (`ACTIVATION_SDGLU`); MoA's candidate list does
+not include it. `sdglu`, `sd_glu` and case variants are accepted by the native
+parser. The `train-sm120.sh` wrapper accepts `--activation sd-glu`.
+
+## Build and test in llm.kittens
+
+Rebuild `train_gpt2cu` with the checkout's normal CUDA/Torch build environment,
+then select `-af sd-glu`. A host-only capability check is:
+
+```bash
+./train_gpt2cu -e gpt2:d6 -af sd-glu -x 0
+```
+
+It reports `activation=sd-glu sd_swiglu_abi=2 sd_glu_abi=1`. A bounded BF16 CUDA
+test is provided as a separate target:
+
+```bash
+make test_sd_glu PRECISION=BF16
+./test_sd_glu
+```
+
+The test compares native forward, both input gradients and both scalar gradients
+with independent double-precision host references. It covers signed and zero up
+values, gate bounds, saturated tails, partial blocks, accumulation and padding.
+Explicit device buffers total less than 0.4 MiB; it does not train a model.
+
+The parly-llm feature build of this gate is selected in that project with
+`prepare-hansard-trainer.sh --sd-swiglu --padding-mask`. Its synthetic d6 tests
+passed on RTX 5090 at recomputation levels 0, 1 and 2, including both learned
+scalars, FP32 microbatch accumulation, a finite optimizer update and CPU
+checkpoint loading. Checkpoints after the update were identical across all
+three recomputation modes. Training quality and throughput are unmeasured.
+
+
+================================================================================
+## 23. SD-SwiGLU.md
+================================================================================
+
+# SD-SwiGLU
+
+SD-SwiGLU multiplies a separate up projection by the **SD-PReLU function of the
+gate**. Select it in the native llm.kittens trainer with `-af sd-swiglu`.
+
+```text
+z = W_gate x
+u = W_up x + b_up
+a = 0.30 * sigmoid(theta_a)
+b = 0.50 + softplus(theta_b)
+q = a + (1 - a) * sigmoid(b * z)
+m = z * q
+h = m * u
+out = W_down h + b_down
+```
+
+The multiplier `m = z * (a + (1 - a) * sigmoid(b * z))` is SD-PReLU applied to
+the gate pre-activation. At `a = 0, b = 1` it is `silu(z)`, so the unit is
+SwiGLU (`silu(gate) * up`). `a` sets the slope of the multiplier for very
+negative `z` (`m ≈ a * z`), and `b` sets how sharply the gate switches.
+
+`m` takes the sign of `z` and is not bounded: `h` can flip the sign of `u` and
+exceed it in magnitude, with `abs(m) <= abs(z)` in real arithmetic. `m` is
+zero at `z = 0`. For `a` below about 0.0908 the multiplier is not monotone in
+`z`: it dips on the negative side, as SiLU does. The native sigmoid clamps its
+argument to `[-20, 20]` for numerical stability, and backward differentiates
+that clamp.
+
+[SD-GLU](SD-GLU.md) is the sibling unit whose multiplier is the gate `q` alone,
+which keeps the multiplier in `[a, 1]`.
+
+| | SD-GLU | SD-SwiGLU |
+|---|---|---|
+| Multiplier on `u` | `q` | `z * q` |
+| Range of the multiplier | `[a, 1]` | unbounded; sign of `z` |
+| At `a = 0, b = 1` | sigmoid GLU, `sigmoid(z) * u` | SwiGLU, `silu(z) * u` |
+| At `z = 0` | `h = (1 + a)/2 * u` | `h = 0` |
+| Sign of `h` | sign of `u` | sign of `z * u` |
+
+## Gradients
+
+With `s = sigmoid(b * z)` and `s' = s * (1 - s)` (zero where the clamp is
+active):
+
+```text
+dh/dz = u * (q + z * (1 - a) * b * s')
+dh/du = z * q
+dh/da = u * z * (1 - s)
+dh/db = u * (1 - a) * z^2 * s'
+da/dtheta_a = a * (1 - a / 0.30)
+db/dtheta_b = sigmoid(theta_b)
+```
+
+The scalar gradients are summed over every token and hidden channel of the
+block in FP32 before the chain to `theta_a` and `theta_b` is applied.
+
+## Parameters and layout
+
+Each block learns two raw scalars, `theta_a` and `theta_b`, shared by all its
+hidden channels and tokens. They reuse SD-PReLU's parameterization and depth
+initialization: `a = 0.10`, and `b = exp(0.50 * layer / (layers - 1))`, with
+`b = 1` for a single block. The scalar tensor stores 64 slots per block for the
+existing 128-byte alignment; only its first two slots are active, and the
+remaining slots stay zero.
+
+The implementation uses llm.kittens' existing gated MLP width, `4C`, and three
+matrix multiplications. The gate projection has no bias; the up and down
+projections retain the trainer's existing biases. Compared with the pointwise
+SD-PReLU MLP, each block adds `4C * C` gate weights. With d36, C=1280 and the
+current GPT-2 vocabulary/position layout, that is **1,010,022,144 stored
+parameters**, versus 774,092,544 for SD-PReLU.
+
+SD-SwiGLU and SD-GLU share one parameter layout, so the checkpoint size check
+cannot tell them apart. A checkpoint must be loaded with the flag it was trained
+with: an SD-GLU checkpoint loaded with `-af sd-swiglu` is accepted and computes
+a different function.
+
+The native implementation supports forward, backward, both projection
+gradients, both scalar gradients, accumulation and recomputation levels 0–2.
+The activation has enum value 11 (`ACTIVATION_SDSWIGLU`); MoA's candidate list
+does not include it. `sdswiglu`, `sd_swiglu` and case variants are accepted by
+the native parser. The `train-sm120.sh` wrapper accepts
+`--activation sd-swiglu`.
 
 ## Build and test in llm.kittens
 
@@ -5091,8 +5279,11 @@ then select `-af sd-swiglu`. A host-only capability check is:
 ./train_gpt2cu -e gpt2:d6 -af sd-swiglu -x 0
 ```
 
-It reports `activation=sd-swiglu sd_swiglu_abi=1`. A bounded BF16 CUDA test is
-provided as a separate target:
+It reports `activation=sd-swiglu sd_swiglu_abi=2 sd_glu_abi=1`. `SD_SWIGLU_ABI`
+is 2 for this multiplier; a consumer that pins `sd_swiglu_abi=1` is expecting a
+different function and should not run against this build.
+
+A BF16 CUDA test is provided as a separate target:
 
 ```bash
 make test_sd_swiglu PRECISION=BF16
@@ -5100,20 +5291,22 @@ make test_sd_swiglu PRECISION=BF16
 ```
 
 The test compares native forward, both input gradients and both scalar gradients
-with independent double-precision host references. It covers signed and zero up
-values, gate bounds, saturated tails, partial blocks, accumulation and padding.
-Explicit device buffers total less than 0.4 MiB; it does not train a model.
+with independent double-precision host references. It covers the sign and
+magnitude of the multiplier, the SwiGLU limit, saturated tails, partial blocks,
+accumulation and padding, and one buffer larger than the backward kernel's
+1024-block grid cap, so the capped grid-stride reduction used at training shapes
+is exercised. Explicit device buffers total about 30 MiB; it does not train a
+model.
 
-The matching parly-llm feature build uses
-`prepare-hansard-trainer.sh --sd-swiglu --padding-mask`. Its synthetic d6 tests
-passed on RTX 5090 at recomputation levels 0, 1 and 2, including both learned
-scalars, FP32 microbatch accumulation, a finite optimizer update and CPU
-checkpoint loading. Checkpoints after the update were identical across all
-three recomputation modes. Training quality and throughput are unmeasured.
+Verified on an RTX 5090 (SM120 build): `test_sd_swiglu` and `test_sd_glu` pass;
+an 80-step `gpt2:d6` TinyStories run gives identical losses at recomputation
+levels 0, 1 and 2; and after 300 steps both learned scalars have moved from
+their initial values in every layer. Training quality and throughput at scale
+are unmeasured.
 
 
 ================================================================================
-## 23. .claude/skills/llm-kittens-port/SKILL.md
+## 24. .claude/skills/llm-kittens-port/SKILL.md
 ================================================================================
 
 ---
@@ -5146,7 +5339,8 @@ for unrelated repository work.
 6. [`docs/activations.md`](../../../docs/activations.md) — the `-af` MLP
    activation modes and their parameter layout. Read it before touching
    `llmc/activation_select.cuh`, `llmc/activations.cuh`,
-   `llmc/sd_swiglu.cuh`, or the MLP section of `train_gpt2.cu`.
+   `llmc/sd_glu.cuh`, `llmc/sd_swiglu.cuh`, or the MLP section of
+   `train_gpt2.cu`.
 
 ## Hard rules (non-negotiable)
 
@@ -5259,7 +5453,7 @@ The most commonly referenced ones:
 
 
 ================================================================================
-## 24. .claude/skills/validate-h100/SKILL.md
+## 25. .claude/skills/validate-h100/SKILL.md
 ================================================================================
 
 ---
