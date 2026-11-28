@@ -62,11 +62,11 @@
 - [docs/kernel-reference.md](docs/kernel-reference.md): per-kernel
   mapping table, shape constraints, current vs target state, GPT-2 activation
   headers, and extension kernels not wired into a trainer
-- [docs/activations.md](docs/activations.md): the eleven `-af` MLP activation
+- [docs/activations.md](docs/activations.md): the twelve `-af` MLP activation
   modes of `train_gpt2cu`; formulas, learned parameters, initialization,
   tensor layout (`fcgatew` index 14, `fcpreluw` index 15) and checkpoint
-  compatibility for the project-specific `sd-prelu`, `sd-swiglu`, `ensemble`
-  and `moa`
+  compatibility for the project-specific `sd-prelu`, `sd-glu`, `sd-swiglu`,
+  `ensemble` and `moa`
 - [docs/sm120-rtx5090-baseline.md](docs/sm120-rtx5090-baseline.md): recorded
   RTX 5090 baseline build, defaults, validation command and timings
 - [docs/precision.md](docs/precision.md): BF16-only invariant and v2 plan
@@ -100,8 +100,12 @@
   kernels, `MOA_CANDIDATES`, SD-PReLU constants.
 - [llmc/activations.cuh](llmc/activations.cuh): plain CUDA pointwise
   activation kernels incl. ReLU, SiLU, ReLU², PReLU, SD-PReLU.
+- [llmc/sd_glu.cuh](llmc/sd_glu.cuh): SD-GLU gated activation (sigmoid gate
+  with a learned floor) forward/backward; `dev/cuda/test_sd_glu.cu` is its
+  parity probe.
 - [llmc/sd_swiglu.cuh](llmc/sd_swiglu.cuh): SD-SwiGLU gated activation
-  forward/backward; `dev/cuda/test_sd_swiglu.cu` is its parity probe.
+  (SD-PReLU of the gate, times up) forward/backward;
+  `dev/cuda/test_sd_swiglu.cu` is its parity probe.
 - [llmc/mhc.cuh](llmc/mhc.cuh): Manifold-Constrained Hyper-Connection residual
   forward/backward; `make test_mhc`; not wired into a trainer.
 - [llmc/tk/gemm_sm120.cuh](llmc/tk/gemm_sm120.cuh),
@@ -111,8 +115,9 @@
   `--activation` / `--moa-interval`.
 - [sample_gpt2.py](sample_gpt2.py): PyTorch sampler for GPT-2 `.bin`
   checkpoints (standard pointwise layout).
-- [DTSG-PReLU.md](DTSG-PReLU.md), [SD-SwiGLU.md](SD-SwiGLU.md): design notes
-  behind `-af sd-prelu` and `-af sd-swiglu`.
+- [DTSG-PReLU.md](DTSG-PReLU.md), [SD-GLU.md](SD-GLU.md),
+  [SD-SwiGLU.md](SD-SwiGLU.md): design notes behind `-af sd-prelu`,
+  `-af sd-glu` and `-af sd-swiglu`.
 - [nfn-coverage-todo.md](nfn-coverage-todo.md): status of the NeuralFn
   coverage kernels in `llmc/` that no trainer includes.
 - [dev/cuda/gpt2_validate.cu](dev/cuda/gpt2_validate.cu): forward-only GPT-2

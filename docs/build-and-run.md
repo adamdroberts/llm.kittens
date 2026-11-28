@@ -50,6 +50,7 @@ make test_layernorm   # GPT LayerNorm fwd/fused/bwd smoke harness against CPU re
 make test_rope        # M6 RoPE fwd/bwd smoke harness against CPU reference
 make test_rmsnorm     # M6 RMSNorm fwd/fused/bwd smoke harness against CPU reference
 make test_swiglu      # M6 SwiGLU fwd/bwd smoke harness against CPU reference
+make test_sd_glu      # SD-GLU fwd/bwd + scalar-gradient parity probe (-af sd-glu kernels)
 make test_sd_swiglu   # SD-SwiGLU fwd/bwd + scalar-gradient parity probe (-af sd-swiglu kernels)
 make test_mhc         # Manifold-Constrained Hyper-Connection residual fwd/bwd smoke
 make test_attention_gqa # M6 GQA + RoPE smoke harness against CPU reference

@@ -69,7 +69,7 @@ GPT-3 descriptor variants (`gpt3:c384` … `gpt3:c12288`).
 |---|---|---|
 | `-f <0\|1>` | `1` | TF32 override. |
 | `-ge <0\|1\|2>` | backend default | GELU fusion: `0` plain CUDA GELU, `1` fused MLP-up bias+GELU epilogue, `2` reserved. SM120 builds default to `1`; non-SM120 builds default to `0`. Applies only while the active activation is `gelu`; has no effect on `SM100` / `SM103`. |
-| `-af <name>` | `gelu` | MLP activation: `gelu`, `relu`, `silu`, `relu2`, `prelu`, `sd-prelu`, `sd-swiglu`, `swiglu`, `geglu`, `ensemble`, `moa`. Case-insensitive. Changes the parameter layout for the gated and parametric modes. See [`activations.md`](activations.md). |
+| `-af <name>` | `gelu` | MLP activation: `gelu`, `relu`, `silu`, `relu2`, `prelu`, `sd-prelu`, `sd-glu`, `sd-swiglu`, `swiglu`, `geglu`, `ensemble`, `moa`. Case-insensitive. Changes the parameter layout for the gated and parametric modes. See [`activations.md`](activations.md). |
 | `-ak <int>` | `50` | Mixture-of-Activations probe interval in steps. Used only with `-af moa`; values below `1` are treated as `1`. |
 | `-r <0\|1\|2>` | `1` | Recompute during backward: `0` none, `1` GELU, `2` GELU+LN. |
 | `-a <0\|1>` | `0` | Overfit a single batch (debug only). |
@@ -93,7 +93,7 @@ GPT-3 descriptor variants (`gpt3:c384` … `gpt3:c12288`).
 the parameter metadata, and runs the host-only ZeRO layout validator. CUDA is
 not initialized. The harness uses this in `gpt-dry`. The dry run sizes the
 model for the chosen `-af` and prints
-`GPT dry run: activation=<name> sd_swiglu_abi=<n>`.
+`GPT dry run: activation=<name> sd_swiglu_abi=<n> sd_glu_abi=<n>`.
 
 ### Startup table rows that identify the kernel mix
 
@@ -156,7 +156,7 @@ writing to `log124M/5090_S`.
 
 | Option | Default | Purpose |
 |---|---|---|
-| `--activation <name>` | `gelu` | Forwarded as `-af`. Lower-cased and validated against the eleven modes. |
+| `--activation <name>` | `gelu` | Forwarded as `-af`. Lower-cased and validated against the twelve modes. |
 | `--moa-interval <N>` | `50` | Forwarded as `-ak` when `--activation moa`. |
 
 Any other argument is rejected.

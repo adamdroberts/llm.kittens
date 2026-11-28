@@ -214,7 +214,7 @@ endif
 
 $(info ---------------------------------------------)
 
-.PHONY: all cuda_runtime_check test_dataloader test_matmul bench_sm120_matmul bench_sm120_cublaslt_epilogue_algos bench_sm120_attention bench_sm120_layernorm bench_sm120_runtime test_attention test_layernorm test_rope test_rmsnorm test_swiglu test_sd_swiglu test_mhc test_attention_gqa test_bias test_gelu test_fused_classifier test_encoder test_adamw test_global_norm test-kernels probe_layernorm_ref probe_layernorm_tk probe_gelu_ref probe_gelu_tk probe_encoder_ref probe_encoder_tk probe_global_norm_ref probe_global_norm_tk probe_swiglu probe_adamw_ref probe_adamw_tk probe_fused_classifier_ref probe_fused_classifier_tk probe_attention_ref probe_attention_tk probe_matmul_ref probe_matmul_tk probe_rmsnorm probe_rope probe_attention_gqa parity-kernels train_gpt2cu train_llama3cu gpt2_validate test_gpt2cu profile_gpt2cu clean
+.PHONY: all cuda_runtime_check test_dataloader test_matmul bench_sm120_matmul bench_sm120_cublaslt_epilogue_algos bench_sm120_attention bench_sm120_layernorm bench_sm120_runtime test_attention test_layernorm test_rope test_rmsnorm test_swiglu test_sd_glu test_sd_swiglu test_mhc test_attention_gqa test_bias test_gelu test_fused_classifier test_encoder test_adamw test_global_norm test-kernels probe_layernorm_ref probe_layernorm_tk probe_gelu_ref probe_gelu_tk probe_encoder_ref probe_encoder_tk probe_global_norm_ref probe_global_norm_tk probe_swiglu probe_adamw_ref probe_adamw_tk probe_fused_classifier_ref probe_fused_classifier_tk probe_attention_ref probe_attention_tk probe_matmul_ref probe_matmul_tk probe_rmsnorm probe_rope probe_attention_gqa parity-kernels train_gpt2cu train_llama3cu gpt2_validate test_gpt2cu profile_gpt2cu clean
 
 ifeq ($(NVCC),)
   $(error nvcc not found — install CUDA Toolkit 12.4+)
@@ -275,7 +275,10 @@ test_rmsnorm: dev/cuda/test_rmsnorm.cu llmc/rmsnorm.cuh llmc/tk/rmsnorm_tk.cuh l
 test_swiglu: dev/cuda/test_swiglu.cu llmc/swiglu.cuh llmc/cuda_utils.cuh
 	$(NVCC) $(NVCC_FLAGS) -I. dev/cuda/test_swiglu.cu $(NVCC_LDFLAGS) $(NVCC_INCLUDES) $(NVCC_LDLIBS) -o $@
 
-test_sd_swiglu: dev/cuda/test_sd_swiglu.cu llmc/sd_swiglu.cuh llmc/activation_select.cuh llmc/activations.cuh llmc/cuda_utils.cuh
+test_sd_glu: dev/cuda/test_sd_glu.cu llmc/sd_glu.cuh llmc/sd_swiglu.cuh llmc/activation_select.cuh llmc/activations.cuh llmc/cuda_utils.cuh
+	$(NVCC) $(NVCC_FLAGS) -I. dev/cuda/test_sd_glu.cu $(NVCC_LDFLAGS) $(NVCC_INCLUDES) $(NVCC_LDLIBS) -o $@
+
+test_sd_swiglu: dev/cuda/test_sd_swiglu.cu llmc/sd_swiglu.cuh llmc/sd_glu.cuh llmc/activation_select.cuh llmc/activations.cuh llmc/cuda_utils.cuh
 	$(NVCC) $(NVCC_FLAGS) -I. dev/cuda/test_sd_swiglu.cu $(NVCC_LDFLAGS) $(NVCC_INCLUDES) $(NVCC_LDLIBS) -o $@
 
 test_mhc: dev/cuda/test_mhc.cu llmc/mhc.cuh llmc/cuda_utils.cuh llmc/cuda_common.h
@@ -394,7 +397,7 @@ parity-kernels: probe_layernorm_ref probe_layernorm_tk \
                 probe_matmul_ref probe_matmul_tk \
                 probe_swiglu probe_rmsnorm probe_rope probe_attention_gqa
 
-train_gpt2cu: train_gpt2.cu llmc/matmul.cuh llmc/attention.cuh llmc/layernorm.cuh llmc/tk/layernorm_tk.cuh llmc/gelu.cuh llmc/activations.cuh llmc/activation_select.cuh $(wildcard llmc/sd_swiglu.cuh) llmc/memory.cuh $(LIBTORCH_MEMORY_OBJ)
+train_gpt2cu: train_gpt2.cu llmc/matmul.cuh llmc/attention.cuh llmc/layernorm.cuh llmc/tk/layernorm_tk.cuh llmc/gelu.cuh llmc/activations.cuh llmc/activation_select.cuh $(wildcard llmc/sd_glu.cuh) $(wildcard llmc/sd_swiglu.cuh) llmc/memory.cuh $(LIBTORCH_MEMORY_OBJ)
 	$(NVCC) $(NVCC_FLAGS) -I. $< $(NVCC_LDFLAGS) $(NVCC_INCLUDES) $(NVCC_LDLIBS) $(CUDA_OUTPUT_FILE)
 
 train_llama3cu: train_llama3.cu llmc/rmsnorm.cuh llmc/tk/rmsnorm_tk.cuh llmc/rope.cuh llmc/tk/rope_tk.cuh llmc/attention_gqa.cuh llmc/tk/attention_gqa_h100.cuh llmc/swiglu.cuh
@@ -403,12 +406,12 @@ train_llama3cu: train_llama3.cu llmc/rmsnorm.cuh llmc/tk/rmsnorm_tk.cuh llmc/rop
 gpt2_validate: dev/cuda/gpt2_validate.cu train_gpt2.cu llmc/matmul.cuh llmc/attention.cuh llmc/layernorm.cuh llmc/tk/layernorm_tk.cuh llmc/gelu.cuh llmc/memory.cuh $(LIBTORCH_MEMORY_OBJ)
 	$(NVCC) $(NVCC_FLAGS) -I. $< $(NVCC_LDFLAGS) $(NVCC_INCLUDES) $(NVCC_LDLIBS) $(CUDA_OUTPUT_FILE)
 
-test_gpt2cu: test_gpt2.cu train_gpt2.cu llmc/matmul.cuh llmc/attention.cuh llmc/layernorm.cuh llmc/tk/layernorm_tk.cuh llmc/gelu.cuh llmc/memory.cuh $(LIBTORCH_MEMORY_OBJ) llmc/activation_select.cuh llmc/activations.cuh $(wildcard llmc/sd_swiglu.cuh)
+test_gpt2cu: test_gpt2.cu train_gpt2.cu llmc/matmul.cuh llmc/attention.cuh llmc/layernorm.cuh llmc/tk/layernorm_tk.cuh llmc/gelu.cuh llmc/memory.cuh $(LIBTORCH_MEMORY_OBJ) llmc/activation_select.cuh llmc/activations.cuh $(wildcard llmc/sd_glu.cuh) $(wildcard llmc/sd_swiglu.cuh)
 	$(NVCC) $(NVCC_FLAGS) -I. $< $(NVCC_LDFLAGS) $(NVCC_INCLUDES) $(NVCC_LDLIBS) $(CUDA_OUTPUT_FILE)
 
-profile_gpt2cu: profile_gpt2.cu train_gpt2.cu llmc/matmul.cuh llmc/attention.cuh llmc/layernorm.cuh llmc/tk/layernorm_tk.cuh llmc/gelu.cuh llmc/memory.cuh $(LIBTORCH_MEMORY_OBJ) llmc/activation_select.cuh llmc/activations.cuh $(wildcard llmc/sd_swiglu.cuh)
+profile_gpt2cu: profile_gpt2.cu train_gpt2.cu llmc/matmul.cuh llmc/attention.cuh llmc/layernorm.cuh llmc/tk/layernorm_tk.cuh llmc/gelu.cuh llmc/memory.cuh $(LIBTORCH_MEMORY_OBJ) llmc/activation_select.cuh llmc/activations.cuh $(wildcard llmc/sd_glu.cuh) $(wildcard llmc/sd_swiglu.cuh)
 	$(NVCC) $(NVCC_FLAGS) -I. -lineinfo $< $(NVCC_LDFLAGS) $(NVCC_INCLUDES) $(NVCC_LDLIBS) $(CUDA_OUTPUT_FILE)
 
 clean:
-	$(REMOVE_FILES) cuda_runtime_check test_dataloader test_matmul bench_sm120_matmul bench_sm120_cublaslt_epilogue_algos bench_sm120_attention bench_sm120_layernorm bench_sm120_runtime test_attention test_layernorm test_rope test_rmsnorm test_swiglu test_sd_swiglu test_mhc test_attention_gqa test_bias test_gelu test_fused_classifier test_encoder test_adamw test_global_norm probe_layernorm_ref probe_layernorm_tk probe_gelu_ref probe_gelu_tk probe_encoder_ref probe_encoder_tk probe_global_norm_ref probe_global_norm_tk probe_adamw_ref probe_adamw_tk probe_fused_classifier_ref probe_fused_classifier_tk probe_attention_ref probe_attention_tk probe_matmul_ref probe_matmul_tk probe_swiglu probe_rmsnorm probe_rope probe_attention_gqa train_gpt2cu train_llama3cu gpt2_validate test_gpt2cu profile_gpt2cu
+	$(REMOVE_FILES) cuda_runtime_check test_dataloader test_matmul bench_sm120_matmul bench_sm120_cublaslt_epilogue_algos bench_sm120_attention bench_sm120_layernorm bench_sm120_runtime test_attention test_layernorm test_rope test_rmsnorm test_swiglu test_sd_glu test_sd_swiglu test_mhc test_attention_gqa test_bias test_gelu test_fused_classifier test_encoder test_adamw test_global_norm probe_layernorm_ref probe_layernorm_tk probe_gelu_ref probe_gelu_tk probe_encoder_ref probe_encoder_tk probe_global_norm_ref probe_global_norm_tk probe_adamw_ref probe_adamw_tk probe_fused_classifier_ref probe_fused_classifier_tk probe_attention_ref probe_attention_tk probe_matmul_ref probe_matmul_tk probe_swiglu probe_rmsnorm probe_rope probe_attention_gqa train_gpt2cu train_llama3cu gpt2_validate test_gpt2cu profile_gpt2cu
 	rm -f $(BUILD_DIR)/*.o

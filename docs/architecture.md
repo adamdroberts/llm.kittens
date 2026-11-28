@@ -64,6 +64,7 @@ llm.kittens/
 ├── train-sm120.sh            SM120 TinyStories launch wrapper; `--activation` / `--moa-interval`.
 ├── sample_gpt2.py            PyTorch sampler for GPT-2 `.bin` checkpoints.
 ├── DTSG-PReLU.md             Design report behind `-af sd-prelu`.
+├── SD-GLU.md                 Design note behind `-af sd-glu`.
 ├── SD-SwiGLU.md              Design note behind `-af sd-swiglu`.
 ├── nfn-coverage-todo.md      Status of the NeuralFn coverage kernels in llmc/.
 ├── train_gpt2.py             PyTorch reference / .bin exporter (verbatim).
@@ -105,7 +106,8 @@ llm.kittens/
 │   ├── swiglu.cuh            [M6 ✓ / test_swiglu compile] SwiGLU + GEGLU gated activations (plain CUDA).
 │   ├── activation_select.cuh GPT-2 `-af` selector: ActivationType, name parser, pointwise/gated dispatch, ensemble kernels, MoA candidates. docs/activations.md.
 │   ├── activations.cuh       Pointwise activation kernels incl. ReLU, SiLU, ReLU², PReLU, SD-PReLU (plain CUDA).
-│   ├── sd_swiglu.cuh         SD-SwiGLU gated activation fwd/bwd (plain CUDA).
+│   ├── sd_glu.cuh            SD-GLU gated activation fwd/bwd (plain CUDA).
+│   ├── sd_swiglu.cuh         SD-SwiGLU gated activation fwd/bwd (plain CUDA; builds on sd_glu.cuh).
 │   ├── mhc.cuh               Manifold-Constrained Hyper-Connection residual fwd/bwd (plain CUDA; not wired into a trainer).
 │   ├── memory.cuh            SM120 zero/copy candidates: CUDA kernel route and LibTorch C++ route.
 │   ├── libtorch_memory.cpp   LibTorch `from_blob` + `zero_()` bridge, built to build/libtorch_memory.o on SM120.
@@ -139,6 +141,7 @@ llm.kittens/
 │   │   ├── test_rope.cu            RoPE smoke harness (✓ compile; runtime pending).
 │   │   ├── test_rmsnorm.cu         RMSNorm smoke harness (✓ compile; runtime pending).
 │   │   ├── test_swiglu.cu          SwiGLU smoke harness (✓ compile; runtime pending).
+│   │   ├── test_sd_glu.cu          SD-GLU fwd/bwd + scalar-gradient parity probe (`make test_sd_glu`).
 │   │   ├── test_sd_swiglu.cu       SD-SwiGLU fwd/bwd + scalar-gradient parity probe (`make test_sd_swiglu`).
 │   │   ├── test_mhc.cu             MHC residual fwd/bwd smoke (`make test_mhc`).
 │   │   ├── bench_prelu.cu          PReLU forward throughput bench (`make bench_prelu DEVICE_ARCH=SM120`).

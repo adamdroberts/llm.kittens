@@ -109,9 +109,9 @@ typedef struct {
 
 // the parameters of the model
 // NOTE: fcgatew (index 14) is the MLP gate up-projection used ONLY by gated
-// activations (swiglu/geglu). fcpreluw (index 15) is the learnable parametric-
+// activations (swiglu/geglu/sd-glu/sd-swiglu). fcpreluw (index 15) is the learnable parametric-
 // activation weight: for -af prelu it is the per-channel PReLU slope (L*4C); for
-// -af sd-prelu it instead holds the two per-layer SD-PReLU scalars [theta_a,
+// -af sd-prelu, sd-glu and sd-swiglu it instead holds the two per-layer SD scalars [theta_a,
 // theta_b] in a 128-byte-padded per-layer block (L*SDPRELU_PARAMS_PER_LAYER, only
 // the first 2 used). Both are sized 0 for modes that don't use them, so they occupy
 // no memory and are a no-op in every per-tensor loop. They are inserted right
@@ -134,7 +134,7 @@ typedef struct {
     floatX* fcprojw; // (L, C, 4*C)
     floatX* fcprojb; // (L, C)
     floatX* fcgatew; // (L, 4*C, C) gated activations only (0-sized otherwise)
-    floatX* fcpreluw; // parametric-activation params: (L,4*C) PReLU slope for -af prelu, or (L,64) padded SD-PReLU [theta_a,theta_b]+zeros for -af sd-prelu (0-sized otherwise)
+    floatX* fcpreluw; // parametric-activation params: (L,4*C) PReLU slope for -af prelu, or (L,64) padded SD [theta_a,theta_b]+zeros for -af sd-prelu / sd-glu / sd-swiglu (0-sized otherwise)
     floatX* lnfw; // (C)
     floatX* lnfb; // (C)
 } ParameterTensors;
@@ -424,7 +424,7 @@ typedef struct {
     // todo - if other functions need cpu scratch buffers in the future, reuse as generic scratch?
     int* workload_indices; // encoder_backward, B*T*num_c_groups (int)
     int4* bucket_info;     // encoder_backward, B*T*num_c_groups (int4) - size for worst case
-    float* sdprelu_reduce_buf; // 2 fp32 scalars: per-layer (theta_a, theta_b) grad reduction scratch (-af sd-prelu / sd-swiglu)
+    float* sdprelu_reduce_buf; // 2 fp32 scalars: per-layer (theta_a, theta_b) grad reduction scratch (-af sd-prelu / sd-glu / sd-swiglu)
 } GPT2;
 
 void gpt2_init_common(GPT2 *model) {
@@ -974,10 +974,9 @@ void gpt2_forward(GPT2 *model, const int* inputs, size_t B, size_t T) {
             // down-projection (fcprojw, 4C->C) is shared with the pointwise path.
             matmul_forward(l_fch, l_ln2, l_fcw, l_fcb, B, T, C, 4*C, main_stream);          // up (with bias)
             matmul_forward(l_fch_gate, l_ln2, l_fcgatew, NULL, B, T, C, 4*C, main_stream);  // gate (no bias)
-            if (activation_is_sdswiglu(act)) {
+            if (activation_is_sd_gated(act)) {
                 const floatX* l_theta = params.fcpreluw + l * SDPRELU_PARAMS_PER_LAYER;
-                sdswiglu_forward(l_fch_gelu, l_fch_gate, l_fch, l_theta,
-                                 SDPRELU_ALPHA_MAX, SDPRELU_BETA_MIN, B*T*4*C, main_stream);
+                sd_gated_forward(act, l_fch_gelu, l_fch_gate, l_fch, l_theta, B*T*4*C, main_stream);
             } else {
                 gated_forward(act, l_fch_gelu, l_fch_gate, l_fch, B*T*4*C, main_stream);
             }
@@ -1209,10 +1208,9 @@ void gpt2_backward_and_reduce(GPT2 *model, int* inputs, const int* targets, int 
             }
             matmul_forward(l_fch_gate, l_ln2, l_fcgatew, NULL, B, T, C, 4*C, main_stream); // recompute gate pre-act
             if (model->recompute >= 1) {
-                if (activation_is_sdswiglu(act)) {
+                if (activation_is_sd_gated(act)) {
                     const floatX* l_theta = params.fcpreluw + l * SDPRELU_PARAMS_PER_LAYER;
-                    sdswiglu_forward(l_fch_gelu, l_fch_gate, l_fch_pre_gelu, l_theta,
-                                     SDPRELU_ALPHA_MAX, SDPRELU_BETA_MIN, B*T*4*C, main_stream);
+                    sd_gated_forward(act, l_fch_gelu, l_fch_gate, l_fch_pre_gelu, l_theta, B*T*4*C, main_stream);
                 } else {
                     gated_forward(act, l_fch_gelu, l_fch_gate, l_fch_pre_gelu, B*T*4*C, main_stream);
                 }
@@ -1224,13 +1222,12 @@ void gpt2_backward_and_reduce(GPT2 *model, int* inputs, const int* targets, int 
             // split the hidden gradient to the gate and up pre-activations.
             // dgate reuses l_fch_gelu (free now that the matmul above has read it).
             floatX* dgate = l_fch_gelu;
-            if (activation_is_sdswiglu(act)) {
+            if (activation_is_sd_gated(act)) {
                 const floatX* l_theta = params.fcpreluw + l * SDPRELU_PARAMS_PER_LAYER;
                 floatX* dl_theta = grads.fcpreluw + l * SDPRELU_PARAMS_PER_LAYER;
-                sdswiglu_backward(dgate, dup_scratch, dl_theta, dl_bt4c, l_fch_gate,
-                                  l_fch_pre_gelu, l_theta, SDPRELU_ALPHA_MAX, SDPRELU_BETA_MIN,
-                                  B*T*4*C, dweight_accumulate, SDPRELU_PARAMS_PER_LAYER,
-                                  model->sdprelu_reduce_buf, main_stream);
+                sd_gated_backward(act, dgate, dup_scratch, dl_theta, dl_bt4c, l_fch_gate,
+                                  l_fch_pre_gelu, l_theta, B*T*4*C, dweight_accumulate,
+                                  SDPRELU_PARAMS_PER_LAYER, model->sdprelu_reduce_buf, main_stream);
             } else {
                 gated_backward(act, dgate, dup_scratch, dl_bt4c, l_fch_gate, l_fch_pre_gelu, B*T*4*C, main_stream);
             }
@@ -1895,8 +1892,10 @@ void error_usage() {
     fprintf(stderr, "  -f <int>    enable_tf32 override (default: 1, set to 0 to disable tf32)\n");
     fprintf(stderr, "  -w <int>    keep f32 copy of weights for the optimizer? (default: 1, SM120 default: 0)\n");
     fprintf(stderr, "  -ge <int>   gelu fusion: 0=none, 1=TK forward epilogue, 2=reserved (default: 0)\n");
-    fprintf(stderr, "  -af <string> MLP activation: gelu|relu|silu|relu2|prelu|sd-prelu|sd-swiglu|swiglu|geglu|ensemble|moa (default: gelu).\n");
-    fprintf(stderr, "               swiglu/geglu are gated (add a per-layer gate proj, larger model). prelu = Parametric ReLU\n");
+    fprintf(stderr, "  -af <string> MLP activation: gelu|relu|silu|relu2|prelu|sd-prelu|sd-glu|sd-swiglu|swiglu|geglu|ensemble|moa (default: gelu).\n");
+    fprintf(stderr, "               swiglu/geglu/sd-glu/sd-swiglu are gated (add a per-layer gate proj, larger model).\n");
+    fprintf(stderr, "               sd-glu = (a+(1-a)*sigmoid(b*gate))*up, a sigmoid GLU gate with a learned floor; sd-swiglu =\n");
+    fprintf(stderr, "               gate*(a+(1-a)*sigmoid(b*gate))*up, i.e. sd-prelu(gate)*up (swiglu at a=0,b=1). prelu = Parametric ReLU\n");
     fprintf(stderr, "               (learnable per-channel slope, init 0.25). sd-prelu = Semantic-gated, Depth-tempered PReLU\n");
     fprintf(stderr, "               x*(a+(1-a)*sigmoid(b*x)), two learnable per-layer scalars a,b. ensemble = mean(gelu,relu,silu).\n");
     fprintf(stderr, "               moa = Mixture of Activations: probe the 4 weight-preserving pointwise activations (gelu/relu/silu/relu2)\n");
@@ -1977,8 +1976,8 @@ void gpt2_dry_run_validate(const char* model_source, int resuming, int use_maste
     printf0("GPT dry run: max_seq_len=%d vocab=%d padded_vocab=%d layers=%d heads=%d channels=%d\n",
             model.config.max_seq_len, model.config.vocab_size, model.config.padded_vocab_size,
             model.config.num_layers, model.config.num_heads, model.config.channels);
-    printf0("GPT dry run: activation=%s sd_swiglu_abi=%d\n",
-            activation_type_to_string(activation_type), SD_SWIGLU_ABI);
+    printf0("GPT dry run: activation=%s sd_swiglu_abi=%d sd_glu_abi=%d\n",
+            activation_type_to_string(activation_type), SD_SWIGLU_ABI, SD_GLU_ABI);
     printf0("GPT dry run: parameters=%zu bytes=%zu\n",
             model.num_parameters, model.num_parameters_bytes);
     printf0("GPT dry run: resume_loader_state_abi=%d\n",
@@ -2059,7 +2058,7 @@ int main(int argc, char *argv[]) {
         // NOTE: -af and -ak must be matched before the bare -a below (which has no [2] guard).
         else if (argv[i][1] == 'a' && argv[i][2] == 'f') {
             if (!activation_type_from_string(argv[i+1], &activation_type)) {
-                fprintf(stderr, "Unknown activation '%s' (want gelu|relu|silu|relu2|prelu|sd-prelu|sd-swiglu|swiglu|geglu|ensemble|moa)\n", argv[i+1]);
+                fprintf(stderr, "Unknown activation '%s' (want gelu|relu|silu|relu2|prelu|sd-prelu|sd-glu|sd-swiglu|swiglu|geglu|ensemble|moa)\n", argv[i+1]);
                 error_usage();
             }
         }

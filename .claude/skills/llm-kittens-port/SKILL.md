@@ -28,7 +28,8 @@ for unrelated repository work.
 6. [`docs/activations.md`](../../../docs/activations.md) — the `-af` MLP
    activation modes and their parameter layout. Read it before touching
    `llmc/activation_select.cuh`, `llmc/activations.cuh`,
-   `llmc/sd_swiglu.cuh`, or the MLP section of `train_gpt2.cu`.
+   `llmc/sd_glu.cuh`, `llmc/sd_swiglu.cuh`, or the MLP section of
+   `train_gpt2.cu`.
 
 ## Hard rules (non-negotiable)
 

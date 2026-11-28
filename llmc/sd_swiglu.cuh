@@ -1,37 +1,26 @@
 /*
-SD-SwiGLU: a positive, bounded SD-PReLU multiplier on a separate up projection.
-  z = W_gate x; u = W_up x
-  q = a + (1-a)*sigmoid(b*z); h = q*u; out = W_down h
-There is no z factor in q. q is in [a,1], so h preserves u's sign.
+SD-SwiGLU: the SD-PReLU function of the gate, times a separate up projection.
+  z = W_gate x; u = W_up x + b_up
+  q = a + (1-a)*sigmoid(b*z); m = z*q; h = m*u; out = W_down h + b_down
+The multiplier m = z*(a + (1-a)*sigmoid(b*z)) is SD-PReLU applied to z. At a=0,
+b=1 it is silu(z), so the unit is SwiGLU; `a` adds a PReLU-like slope a*z on the
+negative side and `b` sets how sharply the gate switches. m is unbounded and takes
+the sign of z, so h can flip u's sign. sd_glu.cuh is the variant whose multiplier
+is the gate q alone.
 Shares SD-PReLU's two raw scalars, bounded materialization and depth initialization.
 */
 #pragma once
-#include "activations.cuh"
+#include "sd_glu.cuh"
 
-constexpr int SD_SWIGLU_ABI = 1;
+constexpr int SD_SWIGLU_ABI = 2;
 
 namespace llmk_act {
 
-struct SDSwiGLUGate {
-    float value, dz, da, db;
-};
-
-__device__ inline SDSwiGLUGate act_sdswiglu_gate(float z, float a, float b) {
-    const float t = b * z;
-    const float s = act_sdprelu_sigmoid(t);
-    // Differentiate the actual numerical clamp; tails have constant sigmoid.
-    const float ds = (t > -20.0f && t < 20.0f) ? s * (1.0f - s) : 0.0f;
-    return {a + (1.0f - a) * s, (1.0f - a) * b * ds,
-            1.0f - s, (1.0f - a) * z * ds};
-}
-
-__device__ inline void act_sdswiglu_theta_partials(float theta_a, float theta_b,
-                                                 float a, float a_max,
-                                                 float* da, float* db) {
-    *da = (theta_a > -20.0f && theta_a < 20.0f) ? a * (1.0f - a / a_max) : 0.0f;
-    // The derivative of the stable, unclipped softplus used to materialize b.
-    const float e = expf(-fabsf(theta_b));
-    *db = theta_b >= 0.0f ? 1.0f / (1.0f + e) : e / (1.0f + e);
+// m(z) = z*q(z) and its partials, built from the SD-GLU gate q and its partials.
+// Like the gate, this differentiates the actual numerical clamp on b*z.
+__device__ inline SDGLUGate act_sdswiglu_mult(float z, float a, float b) {
+    const SDGLUGate q = act_sdglu_gate(z, a, b);
+    return {z * q.value, q.value + z * q.dz, z * q.da, z * q.db};
 }
 
 } // namespace llmk_act
@@ -47,7 +36,7 @@ __global__ void sdswiglu_forward_kernel(floatX* out, const floatX* gate,
     const x128 zs = load128cs(gate + i), us = load128cs(up + i);
     x128 result;
     for (int k = 0; k < x128::size; ++k) {
-        result[k] = (floatX)(llmk_act::act_sdswiglu_gate((float)zs[k], a, b).value * (float)us[k]);
+        result[k] = (floatX)(llmk_act::act_sdswiglu_mult((float)zs[k], a, b).value * (float)us[k]);
     }
     store128(out + i, result);
 }
@@ -78,12 +67,12 @@ __global__ void sdswiglu_backward_kernel(floatX* dgate, floatX* dup, float* g_ra
         const x128 zs = load128cs(gate + i), us = load128cs(up + i), gs = load128cs(dout + i);
         x128 dz, du;
         for (int k = 0; k < x128::size; ++k) {
-            const auto q = llmk_act::act_sdswiglu_gate((float)zs[k], a, b);
+            const auto m = llmk_act::act_sdswiglu_mult((float)zs[k], a, b);
             const float go = (float)gs[k], gu = go * (float)us[k];
-            dz[k] = (floatX)(gu * q.dz);
-            du[k] = (floatX)(go * q.value);
-            ga += gu * q.da;
-            gb += gu * q.db;
+            dz[k] = (floatX)(gu * m.dz);
+            du[k] = (floatX)(go * m.value);
+            ga += gu * m.da;
+            gb += gu * m.db;
         }
         store128(dgate + i, dz);
         store128(dup + i, du);
@@ -96,17 +85,8 @@ __global__ void sdswiglu_backward_kernel(floatX* dgate, floatX* dup, float* g_ra
     }
 }
 
-__global__ void sdswiglu_finalize_param_grad_kernel(floatX* dtheta, const float* g_raw,
-                                                    const floatX* theta, float a_max,
-                                                    float b_min, int accumulate, int per_layer) {
-    float a, b, da, db;
-    llmk_act::act_sdprelu_materialize((float)theta[0], (float)theta[1], a_max, b_min, &a, &b);
-    llmk_act::act_sdswiglu_theta_partials((float)theta[0], (float)theta[1], a, a_max, &da, &db);
-    dtheta[0] = (floatX)((accumulate ? (float)dtheta[0] : 0.0f) + g_raw[0] * da);
-    dtheta[1] = (floatX)((accumulate ? (float)dtheta[1] : 0.0f) + g_raw[1] * db);
-    for (int j = 2; j < per_layer; ++j) dtheta[j] = (floatX)0.0f;
-}
-
+// The chain from (a, b) to (theta_a, theta_b) is the one SD-GLU uses, so the
+// finalizing kernel is shared (sdglu_finalize_param_grad_kernel in sd_glu.cuh).
 inline void sdswiglu_backward(floatX* dgate, floatX* dup, floatX* dtheta,
                              const floatX* dout, const floatX* gate, const floatX* up,
                              const floatX* theta, float a_max, float b_min, int N,
@@ -118,7 +98,7 @@ inline void sdswiglu_backward(floatX* dgate, floatX* dup, floatX* dtheta,
     cudaCheck(cudaMemsetAsync(g_raw, 0, 2 * sizeof(float), stream));
     sdswiglu_backward_kernel<<<grid_size, block_size, 0, stream>>>(
         dgate, dup, g_raw, dout, gate, up, theta, a_max, b_min, n_packs);
-    sdswiglu_finalize_param_grad_kernel<<<1, 1, 0, stream>>>(
+    sdglu_finalize_param_grad_kernel<<<1, 1, 0, stream>>>(
         dtheta, g_raw, theta, a_max, b_min, accumulate, per_layer);
     cudaCheck(cudaGetLastError());
 }

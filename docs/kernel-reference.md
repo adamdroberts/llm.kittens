@@ -42,9 +42,10 @@ The mapping table below names the SM90 TK template for each wrapper.
 | RoPE forward / backward (Llama-3) | [`llmc/rope.cuh`](../llmc/rope.cuh) | [`llmc/tk/rope_tk.cuh`](../llmc/tk/rope_tk.cuh) | wrap `ThunderKittens/kernels/rotary/rotary.cu`; backward = inverse rotation with `sin -> -sin` | ✅ M6 compile-wired; `test_rope` compile-ready; runtime pending |
 | GELU forward / backward-inplace | [`llmc/gelu.cuh`](../llmc/gelu.cuh) | — | `llm.c/llmc/gelu.cuh:50,59` | ✅ verbatim |
 | SwiGLU (Llama-3) | [`llmc/swiglu.cuh`](../llmc/swiglu.cuh) | — | none — new, plain CUDA elementwise fwd/bwd | ✅ M6 compile-wired; `test_swiglu` compile-ready; runtime pending |
-| GPT-2 MLP activation selector (`-af`) | [`llmc/activation_select.cuh`](../llmc/activation_select.cuh) | — | none — new; dispatches to `gelu.cuh`, `activations.cuh`, `swiglu.cuh`, `sd_swiglu.cuh` | ✅ wired into `train_gpt2.cu`; see [activations.md](activations.md) |
+| GPT-2 MLP activation selector (`-af`) | [`llmc/activation_select.cuh`](../llmc/activation_select.cuh) | — | none — new; dispatches to `gelu.cuh`, `activations.cuh`, `swiglu.cuh`, `sd_glu.cuh`, `sd_swiglu.cuh` | ✅ wired into `train_gpt2.cu`; see [activations.md](activations.md) |
 | ReLU / SiLU / ReLU² / PReLU / SD-PReLU | [`llmc/activations.cuh`](../llmc/activations.cuh) | — | none — new, plain CUDA elementwise fwd/bwd | ✅ wired through `-af` |
 | GEGLU (`gelu(gate) * up`) | [`llmc/swiglu.cuh`](../llmc/swiglu.cuh) | — | none — new, plain CUDA | ✅ wired through `-af geglu` |
+| SD-GLU | [`llmc/sd_glu.cuh`](../llmc/sd_glu.cuh) | — | none — new, plain CUDA | ✅ wired through `-af sd-glu`; `test_sd_glu` |
 | SD-SwiGLU | [`llmc/sd_swiglu.cuh`](../llmc/sd_swiglu.cuh) | — | none — new, plain CUDA | ✅ wired through `-af sd-swiglu`; `test_sd_swiglu` |
 | Cross-entropy + softmax + dlogits (fused) | [`llmc/fused_classifier.cuh`](../llmc/fused_classifier.cuh) | — | `llm.c/llmc/fused_classifier.cuh:140` | ✅ CUDA baseline; SM120 uses a two-pass 1024-thread softmax path |
 | AdamW step | [`llmc/adamw.cuh`](../llmc/adamw.cuh) | — | `llm.c/llmc/adamw.cuh:75,91` | ✅ verbatim |
@@ -407,12 +408,13 @@ and cuBLASLt are referenced only by `SM120` builds with
 `train_gpt2.cu` selects its MLP nonlinearity with `-af`. All activation
 kernels are plain CUDA elementwise kernels shared by every GPU target.
 [activations.md](activations.md) documents each mode, including the
-project-specific `sd-prelu`, `sd-swiglu`, `ensemble` and `moa`.
+project-specific `sd-prelu`, `sd-glu`, `sd-swiglu`, `ensemble` and `moa`.
 
 | Header | Public entry points |
 |---|---|
 | [`llmc/activation_select.cuh`](../llmc/activation_select.cuh) | `ActivationType`, `activation_type_from_string`, `activation_type_to_string`, `activation_forward`, `activation_backward_inplace`, `gated_forward`, `gated_backward`, `ensemble_forward`, `ensemble_backward_inplace`, `MOA_CANDIDATES` |
 | [`llmc/activations.cuh`](../llmc/activations.cuh) | `act_relu_*`, `act_silu_*`, `act_relu2_*`, `act_prelu_forward`, `act_prelu_backward_input`, `act_prelu_slope_grad_accum`, `act_sdprelu_forward`, `act_sdprelu_backward_input`, `act_sdprelu_param_grad_accum` |
+| [`llmc/sd_glu.cuh`](../llmc/sd_glu.cuh) | `sdglu_forward`, `sdglu_backward`, `SD_GLU_ABI` |
 | [`llmc/sd_swiglu.cuh`](../llmc/sd_swiglu.cuh) | `sdswiglu_forward`, `sdswiglu_backward`, `SD_SWIGLU_ABI` |
 | [`llmc/swiglu.cuh`](../llmc/swiglu.cuh) | `swiglu_forward`, `swiglu_backward`, `geglu_forward`, `geglu_backward` |
 

@@ -6,6 +6,53 @@ milestone. Adds within a milestone are listed in chronological order.
 The canonical "what is done / what is left" is [`goal.md`](goal.md). The
 changelog is the diary; `goal.md` is the plan.
 
+## 2026-11-28 — SD-GLU named as a GLU variant; SD-SwiGLU gains its z factor
+
+- The gated unit `h = (a + (1-a)*sigmoid(b*z)) * u` is now **SD-GLU**
+  (`-af sd-glu`, aliases `sdglu` / `sd_glu`, `ACTIVATION_SDGLU = 10`). Its
+  multiplier has no `z` factor, which makes it a sigmoid GLU gate with a
+  learned floor, not a SwiGLU variant, so the name now says so. Kernels:
+  `sdglu_forward` / `sdglu_backward` in `llmc/sd_glu.cuh` (`SD_GLU_ABI = 1`);
+  the kernel bodies are unchanged. Test: `make test_sd_glu`. Design note:
+  [`SD-GLU.md`](SD-GLU.md).
+- **SD-SwiGLU** (`-af sd-swiglu`, `ACTIVATION_SDSWIGLU = 11`) is now
+  `h = z * (a + (1-a)*sigmoid(b*z)) * u`: the SD-PReLU function of the gate
+  times the up projection, which is SwiGLU at `a = 0, b = 1`. New kernels
+  `sdswiglu_forward` / `sdswiglu_backward` in `llmc/sd_swiglu.cuh`, built on
+  the gate and scalar-gradient finalizer of `sd_glu.cuh`. `SD_SWIGLU_ABI` is
+  now 2. Test: `make test_sd_swiglu`. Design note:
+  [`SD-SwiGLU.md`](SD-SwiGLU.md).
+- **Checkpoint compatibility.** Both units share one parameter layout and the
+  activation is not stored in the checkpoint, so the loader cannot tell them
+  apart. Checkpoints trained with `-af sd-swiglu` before this change hold
+  SD-GLU models and must now be loaded with `-af sd-glu`. The dry-run line is
+  `GPT dry run: activation=<name> sd_swiglu_abi=2 sd_glu_abi=1`; tooling that
+  pins `sd_swiglu_abi=1` will reject the new build, which is the intended
+  guard.
+- `llmc/activation_select.cuh`: new enum value, parser aliases,
+  `activation_is_sdglu`, `activation_is_sd_gated`, and the
+  `sd_gated_forward` / `sd_gated_backward` dispatchers used by the three MLP
+  call sites in `train_gpt2.cu`. `-af` usage text, the `Makefile` targets and
+  `train-sm120.sh` accept both names.
+- Docs: `docs/activations.md` (both units, a side-by-side table, the shared
+  layout warning; the enum values listed for `relu2`, `swiglu` and `geglu`
+  now match the source), `docs/kernel-reference.md`, `docs/cli-reference.md`,
+  `docs/build-and-run.md`, `docs/architecture.md`, `docs/testing.md`,
+  `docs/README.md`, `README.md`, `llms.txt`, the `llm-kittens-port` skill, and
+  a regenerated `llms-full.txt` (now 25 pages, adding `SD-GLU.md`).
+- Verification on an RTX 5090 (`DEVICE_ARCH=SM120`, CUDA 13.3, host compiler
+  ROCm clang 22 with `-allow-unsupported-compiler`): `test_sd_glu` and
+  `test_sd_swiglu` pass. `test_sd_swiglu` includes a 2,621,448-element case
+  above the backward kernel's 1024-block grid cap, and five deliberate kernel
+  mutations (gate-gradient term, both scalar partials, grid stride, forward
+  multiplier) were each caught by it. A `gpt2:d6` TinyStories run of 80 steps
+  with `-af sd-swiglu` gave identical losses at `-r 0`, `-r 1` and `-r 2`; a
+  300-step run reached validation loss 3.272 and both learned scalars moved
+  in every layer. The trainer was built to a scratch path; the tracked
+  `train_gpt2cu` binary was not rebuilt. No full-size training run was
+  performed, so training quality and throughput of the new unit are
+  unmeasured.
+
 ## 2026-11-28 — Per-GPU-target kernel mix and activation documentation
 
 - Added [`docs/gpu-targets.md`](docs/gpu-targets.md): the exact kernel mix per
